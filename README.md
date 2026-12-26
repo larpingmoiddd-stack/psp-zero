@@ -17,14 +17,22 @@ This is not PPSSPP and does not pretend to be. It is the real foundation of an e
 | PNG codec | works - pure-Python decode (icons) + encode (screenshots), including Paeth filtering |
 | game icon on the emulator screen | works - press `O`, open one of your images, the game's ICON0 renders on the display |
 | EBOOT runner | works - homebrew `EBOOT.PBP`: PRX loader + relocations + ~100 SDK imports (HLE), runs real pspsdk machine code |
+| kirk decryption | works - the PSP's crypto engine ported from the open-source implementations (libkirk / pspdecrypt): encrypted retail & PSN `EBOOT.BIN` payloads unpack to their ELF, from a PBP or straight out of an ISO/CSO |
 | shell extras | pause, PNG screenshots, 1x-6x zoom, fullscreen, live FPS in the title bar |
-| terminal tools | `inspect`, `icon`, `sfo`, `dis`, `run` with `--trace` |
+| terminal tools | `boot`, `inspect`, `icon`, `sfo`, `dis`, `run` with `--trace` |
 
-## Running homebrew EBOOTs
+## Running EBOOTs (homebrew *and* encrypted)
 
-Press `O` in the shell and open a **homebrew `EBOOT.PBP`** (the kind pspsdk builds - `ms0:/PSP/GAME/<app>/EBOOT.PBP`). psp-zero loads it like the PSP kernel does: PBP container, PRX ELF segments at the real user base `0x08804000`, PSP relocations (`R_MIPS_32/26/HI16/LO16`), then `.lib.stub` import binding - every stub call becomes a Python-side implementation of the real SDK function (display, controls, threads, memory, files, power, time, stdio). Everything else - crt0, newlib printf internals, font rendering, game logic - runs as genuine machine code on the CPU core. Apps that draw straight to the framebuffer (RGB565/8888 via `sceDisplaySetFrameBuf`) render on the screen at up to 60 fps; the display, controls (arrows/WASD, `z`/`x`/`q`/`e` = cross/circle/square/triangle, Enter = start, Shift = select, `l`/`r` = shoulder) and `R` to restart all work in EBOOT mode. File I/O maps `ms0:/...` to a `memstick/` folder next to the EBOOT.
+Press `O` in the shell and open an **`EBOOT.PBP`** - homebrew (pspsdk-built) or an encrypted retail/PSN one. psp-zero loads it like the PSP kernel does: PBP container, PRX ELF segments at the real user base `0x08804000`, PSP relocations (`R_MIPS_32/26/HI16/LO16`), then `.lib.stub` import binding - every stub call becomes a Python-side implementation of the real SDK function (display, controls, threads, memory, files, power, time, stdio). Everything else - crt0, newlib printf internals, font rendering, game logic - runs as genuine machine code on the CPU core. Apps that draw straight to the framebuffer (RGB565/8888 via `sceDisplaySetFrameBuf`) render on the screen at up to 60 fps; the display, controls (arrows/WASD, `z`/`x`/`q`/`e` = cross/circle/square/triangle, Enter = start, Shift = select, `l`/`r` = shoulder) and `R` to restart all work in EBOOT mode. File I/O maps `ms0:/...` to a `memstick/` folder next to the EBOOT.
 
-Honest limits: apps that render through the GE/GPU (`sceGe*`, `sceGu*`) load and execute but the screen stays blank - the GE display-list processor is still on the roadmap. Retail games remain out of reach: their `EBOOT.BIN` is encrypted and the GE + Atrac3+ pieces are the hard ones. The `inspect` command tells you which images are encrypted.
+**Encrypted EBOOT.BIN** (`~PSP` modules - what retail discs and PSN downloads carry) are decrypted by the built-in **kirk engine**: a pure-Python port of the open-source kirk implementations - AES-128/CMAC + the kirk key vault from the Draan kirk-engine (as vendored in PPSSPP's `ext/libkirk`), the per-tag decrypt flows from pspdecrypt's `PrxDecrypter` (types 0/1/2 - game EBOOTs 1.xx through 6.xx), and the loader flow from PPSSPP's module loader (gzip payloads, plain-ELF-behind-header fallbacks). `O` on an `.iso`/`.cso` now decrypts and boots the disc's `EBOOT.BIN` directly, and the CLI does the same headless:
+
+```
+pspzero-cli boot GAME.iso            decrypt the disc's EBOOT.BIN and run it
+pspzero-cli boot EBOOT.PBP --frames 120   run an EBOOT headless, --shot for a PNG
+```
+
+Honest limits: apps that render through the GE/GPU (`sceGe*`, `sceGu*`) load and execute but the screen stays blank - the GE display-list processor is still on the roadmap. A decrypted retail game reaches the CPU with its real ELF (see `inspect`), but it imports dozens of SDK modules beyond the ~100 HLE functions implemented here, so it will not play yet - the crypto is no longer the blocker, the SDK surface and the GE are. ECDSA signature checks on type 0/1 modules are skipped (decrypt-only port); CMAC-verified modules (type 2) verify for real. KL4E/2RLZ payload compression is not implemented (gzip is).
 
 ## Install (Windows, no git needed)
 
@@ -44,6 +52,8 @@ Downloads to `%LOCALAPPDATA%\psp-zero`, adds itself to PATH. Then open a **NEW**
 
 ```
 pspzero                       the emulator window (boots into starfield)
+pspzero-cli boot GAME.iso     decrypt + boot the game's EBOOT.BIN (headless)
+pspzero-cli boot EBOOT.PBP    run a homebrew or PSN EBOOT headless
 pspzero-cli inspect GAME.iso  what's inside your image: tree, title, game ID
 pspzero-cli icon GAME.iso     renders the game's icon in your terminal
 pspzero-cli sfo GAME.iso      full metadata dump
@@ -54,7 +64,7 @@ pspzero-cli run demo pong --frames 300 --trace   CPU trace, instruction by instr
 ### In the window
 
 - `1` starfield, `2` pong, `3` plasma
-- `O` open one of your game images (`.iso` / `.cso`) - parses it and renders the game icon + title
+- `O` open one of your game images (`.iso` / `.cso`) or an `EBOOT.PBP` - boots it (kirk-decrypting encrypted payloads) and renders on the emulator display
 - `Space` pause / resume
 - `P` save a PNG screenshot of the current frame (to your Pictures folder)
 - `+` / `-` zoom the display 1x-6x (up to the screen-fit zoom while fullscreen)
@@ -79,12 +89,13 @@ The CPU core is pure Python and runs on a **block cache**: straight-line runs of
 
 1. ~~ELF loader + basic syscall HLE~~ - **done**: real homebrew EBOOT.PBP files run (see above)
 2. ~~File I/O HLE (`sceIo*`)~~ - **done**: `ms0:/` maps to a host `memstick/` folder
-3. GE display-list interpreter - homebrew 3D (the big remaining piece)
-4. C core for speed (same instruction set, 100x the throughput)
-5. the deep end: retail EBOOT crypto - not promised, ever, casually
+3. ~~kirk decryption of encrypted EBOOT.BIN~~ - **done**: ported from libkirk + pspdecrypt (see above)
+4. GE display-list interpreter - homebrew 3D (the big remaining piece)
+5. C core for speed (same instruction set, 100x the throughput)
+6. the deep end: the rest of the retail SDK surface (modules, GE, Atrac3+) - not promised, ever, casually
 
 ## Legal note
 
-parsing metadata of game images **you already have** is what this tool does; it decrypts nothing and ships no keys. Homebrew PSP development (pspsdk) is the intended execution target as the roadmap lands. Retail games: dump your own UMDs, or support the people still selling remasters.
+parsing metadata and decrypting images **you already have** is what this tool does; it ships no Sony binaries. The kirk decryption section is a port of published open-source work and carries its licenses: the kirk engine + key vault come from the Draan kirk-engine (GPLv3, via PPSSPP's `ext/libkirk`), the per-tag decrypt tables/flows from pspdecrypt (GPLv2+, John-K fork). That section of the code is therefore GPLv3-or-later; the rest of psp-zero stays MIT. Homebrew PSP development (pspsdk) is the intended execution target. Retail games: dump your own UMDs, or support the people still selling remasters.
 
 MIT license - do whatever, ship it, sell it, blame yourself.
