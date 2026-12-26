@@ -54,10 +54,10 @@ pspzero-cli run demo pong --frames 300 --trace   CPU trace, instruction by instr
 - `O` open one of your game images (`.iso` / `.cso`) - parses it and renders the game icon + title
 - `Space` pause / resume
 - `P` save a PNG screenshot of the current frame (to your Pictures folder)
-- `+` / `-` zoom the display 1x-6x
-- `F` fullscreen
+- `+` / `-` zoom the display 1x-6x (up to the screen-fit zoom while fullscreen)
+- `F` fullscreen: largest integer zoom that fits your screen, display centered, status and help hidden - `F` or `Esc` leaves. Fullscreen blits feed Tk a tiny 1x image and let it scale in C, so fullscreen holds 60 fps just like windowed
 - `R` restart the current demo
-- `Esc` quit
+- `Esc` quit (first leaves fullscreen, then quits)
 - live fps and instruction count in the status line, fps in the window title
 - in pong: arrows or WASD move your paddle (left side), the AI plays the right side
 
