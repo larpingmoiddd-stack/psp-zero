@@ -708,7 +708,35 @@ class MIPS:
             if fn == 2:
                 R[rd] = (_s32(R[rs]) * _s32(R[rt])) & 0xFFFFFFFF
                 return None
+            if fn in (0, 1, 4, 5):  # madd/maddu/msub/msubu: 64-bit HI:LO accumulator
+                p = (_s32(R[rs]) * _s32(R[rt])) if fn in (0, 4) else (R[rs] * R[rt])
+                acc = (self.hi << 32) | self.lo
+                acc = acc + p if fn in (0, 1) else acc - p
+                self.lo = acc & 0xFFFFFFFF
+                self.hi = (acc >> 32) & 0xFFFFFFFF
+                return None
+            if fn == 32:  # clz: count leading zeros
+                R[rd] = 32 - R[rs].bit_length()
+                return None
+            if fn == 33:  # clo: count leading ones
+                R[rd] = 32 - ((~R[rs]) & 0xFFFFFFFF).bit_length()
+                return None
             raise CpuError("unknown SPECIAL2 fn=%d at 0x%08X" % (fn, pc))
+        if op == 31:  # SPECIAL3 BSHFL (Allegrex MIPS32r2): seb/seh/wsbh
+            if fn == 32:
+                if sh == 16:  # seb: sign-extend lowest byte
+                    v = R[rt] & 0xFF
+                    R[rd] = (v | 0xFFFFFF00) if v & 0x80 else v
+                    return None
+                if sh == 24:  # seh: sign-extend lowest halfword
+                    v = R[rt] & 0xFFFF
+                    R[rd] = (v | 0xFFFF0000) if v & 0x8000 else v
+                    return None
+                if sh == 2:  # wsbh: swap bytes within each halfword
+                    v = R[rt]
+                    R[rd] = ((((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF))) & 0xFFFFFFFF
+                    return None
+            raise CpuError("unknown SPECIAL3 fn=%d sa=%d at 0x%08X" % (fn, sh, pc))
         addr = (R[rs] + simm) & 0xFFFFFFFF
         if op == 32:  # lb
             v = m.r8(addr)
@@ -804,7 +832,11 @@ class MIPS:
         if op in (8, 9, 10, 11, 12, 13, 14, 15):
             return "line"
         if op == 28:
-            return "line" if (word & 63) == 2 else "bad"
+            return "line" if (word & 63) in (0, 1, 2, 4, 5, 32, 33) else "bad"
+        if op == 31:  # SPECIAL3 BSHFL: seb/seh/wsbh
+            fn = word & 63
+            sa = (word >> 6) & 31
+            return "line" if fn == 32 and sa in (2, 16, 24) else "bad"
         if op in (32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46):
             return "line"
         return "bad"
@@ -930,9 +962,43 @@ class MIPS:
             if rt:
                 out.append("R[%d] = %d" % (rt, (imm << 16) & 0xFFFFFFFF))
             return
-        if op == 28:  # mul (Allegrex SPECIAL2)
-            if rd:
-                out.append("R[%d] = (s32(R[%d]) * s32(R[%d])) & 0xFFFFFFFF" % (rd, rs, rt))
+        if op == 28:  # SPECIAL2: mul / madd family / clz / clo (Allegrex)
+            if fn == 2:
+                if rd:
+                    out.append("R[%d] = (s32(R[%d]) * s32(R[%d])) & 0xFFFFFFFF" % (rd, rs, rt))
+                return
+            if fn in (0, 1, 4, 5):  # madd/maddu/msub/msubu
+                if fn in (0, 4):
+                    out.append("_p = s32(R[%d]) * s32(R[%d])" % (rs, rt))
+                else:
+                    out.append("_p = R[%d] * R[%d]" % (rs, rt))
+                out.append("_c = (cpu.hi << 32) | cpu.lo")
+                out.append("_c = _c + _p" if fn in (0, 1) else "_c = _c - _p")
+                out.append("cpu.lo = _c & 0xFFFFFFFF")
+                out.append("cpu.hi = (_c >> 32) & 0xFFFFFFFF")
+                return
+            if fn == 32:  # clz
+                if rd:
+                    out.append("R[%d] = 32 - R[%d].bit_length()" % (rd, rs))
+                return
+            if fn == 33:  # clo
+                if rd:
+                    out.append("R[%d] = 32 - ((~R[%d]) & 0xFFFFFFFF).bit_length()" % (rd, rs))
+                return
+            return
+        if op == 31:  # SPECIAL3 BSHFL: seb / seh / wsbh (Allegrex)
+            if fn == 32 and sh == 16:  # seb
+                if rd:
+                    out.append("_v = R[%d] & 0xFF" % rt)
+                    out.append("R[%d] = (_v | 0xFFFFFF00) if _v & 0x80 else _v" % rd)
+            elif fn == 32 and sh == 24:  # seh
+                if rd:
+                    out.append("_v = R[%d] & 0xFFFF" % rt)
+                    out.append("R[%d] = (_v | 0xFFFF0000) if _v & 0x8000 else _v" % rd)
+            elif fn == 32 and sh == 2:  # wsbh
+                if rd:
+                    out.append("_v = R[%d]" % rt)
+                    out.append("R[%d] = (((_v & 0x00FF00FF) << 8) | ((_v >> 8) & 0x00FF00FF)) & 0xFFFFFFFF" % rd)
             return
         # --- memory ops: inline RAM/VRAM fast path, helper fallback otherwise
         addr = "R[%d]" % rs if simm == 0 else "(R[%d] + %d) & 0xFFFFFFFF" % (rs, simm)
@@ -1464,8 +1530,24 @@ def disasm_line(word, pc):
         return "xori {}, {}, 0x{:04X}".format(N[rt], N[rs], imm)
     if op == 15:
         return "lui {}, 0x{:04X}".format(N[rt], imm)
-    if op == 28 and fn == 2:
-        return "mul {}, {}, {}".format(N[rd], N[rs], N[rt])
+    if op == 28:
+        if fn == 2:
+            return "mul {}, {}, {}".format(N[rd], N[rs], N[rt])
+        if fn in (0, 1, 4, 5):
+            return "{} {}, {}".format(
+                {0: "madd", 1: "maddu", 4: "msub", 5: "msubu"}[fn], N[rs], N[rt]
+            )
+        if fn == 32:
+            return "clz {}, {}".format(N[rd], N[rs])
+        if fn == 33:
+            return "clo {}, {}".format(N[rd], N[rs])
+    if op == 31 and fn == 32:
+        if sh == 16:
+            return "seb {}, {}".format(N[rd], N[rt])
+        if sh == 24:
+            return "seh {}, {}".format(N[rd], N[rt])
+        if sh == 2:
+            return "wsbh {}, {}".format(N[rd], N[rt])
     mem_ops = {
         32: "lb", 33: "lh", 34: "lwl", 35: "lw", 36: "lbu", 37: "lhu", 38: "lwr",
         40: "sb", 41: "sh", 42: "swl", 43: "sw", 46: "swr",
@@ -1598,6 +1680,22 @@ def lw(rt, off, base): return enc_i(35, base, rt, off)
 def sw(rt, off, base): return enc_i(43, base, rt, off)
 def lhu(rt, off, base): return enc_i(37, base, rt, off)
 def sh_(rt, off, base): return enc_i(41, base, rt, off)
+def madd(rs, rt): return (0x1C << 26) | (rs << 21) | (rt << 16) | 0
+def maddu(rs, rt): return (0x1C << 26) | (rs << 21) | (rt << 16) | 1
+def msub(rs, rt): return (0x1C << 26) | (rs << 21) | (rt << 16) | 4
+def msubu(rs, rt): return (0x1C << 26) | (rs << 21) | (rt << 16) | 5
+def clz(rd, rs): return (0x1C << 26) | (rs << 21) | (rd << 16) | (rd << 11) | 32
+def clo(rd, rs): return (0x1C << 26) | (rs << 21) | (rd << 16) | (rd << 11) | 33
+
+
+def _bshfl(rd, rt, sa):
+    """SPECIAL3 BSHFL group (Allegrex MIPS32r2): sa picks seb/seh/wsbh."""
+    return (31 << 26) | (rt << 16) | (rd << 11) | (sa << 6) | 32
+
+
+def seb(rd, rt): return _bshfl(rd, rt, 16)
+def seh(rd, rt): return _bshfl(rd, rt, 24)
+def wsbh(rd, rt): return _bshfl(rd, rt, 2)
 
 
 def la(rt, addr):
@@ -2042,7 +2140,108 @@ def _demo_pong():
     return _finish_demo(a, code, "pong", DEMO_WIDTH, DEMO_HEIGHT, 60, INPUT_ADDR)
 
 
-DEMO_NAMES = ("starfield", "pong")
+def _demo_plasma():
+    """Per-pixel plasma effect: a horizontal sine wave (A, rebuilt per frame
+    into a scratch table) and a vertical one (B, one register load per row)
+    sum into a 256-color palette index. Every pixel is real MIPS math - two
+    LUT loads, an add, a mask, a palette load - all hand-assembled machine
+    code, like the demoscene did it. The waves scroll at different speeds so
+    the pattern keeps drifting."""
+    import math
+
+    a = Asm(LOAD_BASE)
+    _demo_header(a, DEMO_WIDTH, DEMO_HEIGHT, 60, 0)
+    R = REG
+    a.label("start")
+    a.ins(*la(R["s0"], VRAM_BASE))
+    a.la_label(R["s1"], "lut")
+    a.la_label(R["s2"], "pal")
+    a.la_label(R["s5"], "atab")
+    a.ins(addiu(R["s3"], 0, 0))          # t = frame counter
+    a.ins(addiu(R["s4"], 0, DEMO_WIDTH))
+    a.jmp(j_to(), "frame")
+    a.ins(sll(0, 0, 0))
+
+    a.label("frame")
+    # rebuild the horizontal wave table: atab[x] = LUT[(x + t) & 255]
+    a.ins(addiu(R["t8"], 0, 0))
+    a.label("atab_loop")
+    a.ins(sll(R["t0"], R["t8"], 1))          # 2x horizontal frequency
+    a.ins(addu(R["t0"], R["t0"], R["s3"]))
+    a.ins(andi(R["t0"], R["t0"], 255))
+    a.ins(sll(R["t0"], R["t0"], 1))
+    a.ins(addu(R["t0"], R["t0"], R["s1"]))
+    a.ins(lhu(R["t0"], 0, R["t0"]))
+    a.ins(sll(R["t1"], R["t8"], 1))
+    a.ins(addu(R["t1"], R["t1"], R["s5"]))
+    a.ins(sh_(R["t0"], 0, R["t1"]))      # atab[x] = value
+    a.ins(addiu(R["t8"], R["t8"], 1))
+    a.ins(slti(R["t2"], R["t8"], DEMO_WIDTH))
+    a.b(bne(R["t2"], 0), "atab_loop")
+    a.ins(sll(0, 0, 0))
+    a.ins(addiu(R["s6"], 0, 0))          # y = 0
+    a.label("y_loop")
+    # t9 = LUT[(2*y + 2*t) & 255]  (vertical wave, one load per row)
+    a.ins(sll(R["t1"], R["s3"], 1))
+    a.ins(sll(R["t2"], R["s6"], 1))          # 2x vertical frequency
+    a.ins(addu(R["t1"], R["t2"], R["t1"]))
+    a.ins(andi(R["t1"], R["t1"], 255))
+    a.ins(sll(R["t1"], R["t1"], 1))
+    a.ins(addu(R["t1"], R["t1"], R["s1"]))
+    a.ins(lhu(R["t9"], 0, R["t1"]))
+    # s7 = VRAM + y*W*2
+    a.ins(mul(R["s7"], R["s6"], R["s4"]))
+    a.ins(sll(R["s7"], R["s7"], 1))
+    a.ins(addu(R["s7"], R["s7"], R["s0"]))
+    a.ins(addiu(R["t8"], 0, 0))          # x = 0
+    a.label("px_loop")
+    a.ins(sll(R["t2"], R["t8"], 1))
+    a.ins(addu(R["t2"], R["t2"], R["s5"]))
+    a.ins(lhu(R["t0"], 0, R["t2"]))      # A[x]
+    a.ins(addu(R["t3"], R["t0"], R["t9"]))
+    a.ins(andi(R["t3"], R["t3"], 255))
+    a.ins(sll(R["t4"], R["t3"], 1))
+    a.ins(addu(R["t4"], R["t4"], R["s2"]))
+    a.ins(lhu(R["t6"], 0, R["t4"]))      # PAL[(A[x] + B[y]) & 255]
+    a.ins(sh_(R["t6"], 0, R["s7"]))      # plot
+    a.ins(addiu(R["s7"], R["s7"], 2))
+    a.ins(addiu(R["t8"], R["t8"], 1))
+    a.ins(slti(R["t5"], R["t8"], DEMO_WIDTH))
+    a.b(bne(R["t5"], 0), "px_loop")
+    a.ins(sll(0, 0, 0))
+    a.ins(addiu(R["s6"], R["s6"], 1))
+    a.ins(slti(R["t5"], R["s6"], DEMO_HEIGHT))
+    a.b(bne(R["t5"], 0), "y_loop")
+    a.ins(sll(0, 0, 0))
+    a.ins(addiu(R["s3"], R["s3"], 1))
+    a.ins(addiu(R["v0"], 0, 60))
+    a.ins(syscall())
+    a.jmp(j_to(), "frame")
+    a.ins(sll(0, 0, 0))
+
+    # data: 256-entry sine LUT (0..126), 256-entry plasma palette (RGB565),
+    # and 120 halfwords of scratch for the per-frame horizontal wave
+    a.align(4)
+    a.label("lut")
+    # amplitude 0..126: A+B spans the whole 256-entry palette with no extra
+    # per-pixel shift - the spread is baked into the LUT itself
+    for i in range(256):
+        a.half(int(63 + 63.0 * math.sin(2 * math.pi * i / 256.0)))
+    a.align(4)
+    a.label("pal")
+    for i in range(256):
+        r = int(127.5 + 127.5 * math.sin(2 * math.pi * i / 255.0))
+        g = int(127.5 + 127.5 * math.sin(2 * math.pi * i / 255.0 + 2.0944))
+        b = int(127.5 + 127.5 * math.sin(2 * math.pi * i / 255.0 + 4.1888))
+        a.half(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
+    a.align(4)
+    a.label("atab")
+    a.raw(b"\x00" * (DEMO_WIDTH * 2))
+    code = a.build()
+    return _finish_demo(a, code, "plasma", DEMO_WIDTH, DEMO_HEIGHT, 60, 0, "lut")
+
+
+DEMO_NAMES = ("starfield", "pong", "plasma")
 
 
 def build_demo(name):
@@ -2050,6 +2249,8 @@ def build_demo(name):
         return _demo_starfield()
     if name == "pong":
         return _demo_pong()
+    if name == "plasma":
+        return _demo_plasma()
     raise IsoError("unknown demo '{}' (available: {})".format(name, ", ".join(DEMO_NAMES)))
 
 
@@ -2352,7 +2553,7 @@ def main():
 
     s = sub.add_parser("run", help="execute a demo or raw machine code on the CPU")
     s.add_argument("target", choices=("demo", "file"))
-    s.add_argument("name", help="demo name (starfield, pong) or file path")
+    s.add_argument("name", help="demo name (starfield, pong, plasma) or file path")
     s.add_argument("--base", default="0x0")
     s.add_argument("--frames", type=int, default=60)
     s.add_argument("--steps", type=int, default=None)
