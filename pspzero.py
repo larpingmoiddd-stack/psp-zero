@@ -353,6 +353,35 @@ def encode_png(rows, level=6):
     )
 
 
+def encode_png_flat(w, h, rgb, level=1):
+    """w*h*3 RGB bytes -> PNG bytes. Same encoder as encode_png but fed with
+    a flat pixel buffer straight from vram_to_ppm, so the GUI's PNG-fallback
+    blit never builds Python row tuples."""
+    stride = w * 3
+    raw = bytearray(h * (stride + 1))
+    p = 0
+    for y in range(h):
+        p += 1  # filter type 0 (None) per scanline
+        raw[p : p + stride] = rgb[y * stride : (y + 1) * stride]
+        p += stride
+
+    def chunk(typ, data):
+        return (
+            struct.pack(">I", len(data))
+            + typ
+            + data
+            + struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), level))
+        + chunk(b"IEND", b"")
+    )
+
+
 def icon_to_ascii(rows, cols=60, color=True):
     """Render decoded PNG rows as terminal art (truecolor half-blocks)."""
     h = len(rows)
@@ -480,6 +509,12 @@ class MIPS:
         self.output = []
         self.trace = False
         self.steps = 0
+        # block cache (see run_frame): pc -> (closure, instruction count)
+        self._blocks = {}
+        # address range covered by compiled blocks; any store inside clears them
+        self._crange = [1 << 32, 0]
+        self._ram_len = len(mem.ram)
+        self._vr_len = len(mem.vram)
 
     def start(self, entry):
         self.pc = entry
@@ -732,6 +767,612 @@ class MIPS:
                 "unknown instruction 0x%08X (op=%d) at 0x%08X" % (word, op, pc)
             )
         return None
+
+
+    # ------------------------------------------------ fast block cache -----
+    # The scalar step() above is the exact reference core (used for --trace and
+    # the regression suite). The window runs the same instruction set through a
+    # BLOCK CACHE: the first time execution reaches a straight-line run ending
+    # in a branch, that run is compiled into a single Python closure and cached
+    # by PC - every later pass through it costs one call instead of one call
+    # per instruction. Backward branches compile into an internal loop. Any
+    # store that lands inside compiled code clears the whole cache, so
+    # self-modifying code stays correct. Same idea as a dynarec, one rung down.
+    #
+    # Known limits (documented, deliberate): a block that overwrites its own
+    # instructions mid-run finishes its run on the old code (real dynarecs do
+    # the same), and a branch in a delay slot - architecturally unpredictable
+    # on real MIPS - may resolve differently than the scalar core.
+
+    def _cls(self, word):
+        """Classify an instruction: straight-line / branch / syscall / bad."""
+        op = word >> 26
+        if op == 0:
+            fn = word & 63
+            if fn in (8, 9):
+                return "branch"
+            if fn == 12:
+                return "sys"
+            if fn == 13:
+                return "bad"
+            if fn in (0, 2, 3, 4, 6, 7, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27,
+                      32, 33, 34, 35, 36, 37, 38, 39, 42, 43):
+                return "line"
+            return "bad"
+        if op == 1 or op in (2, 3, 4, 5, 6, 7):
+            return "branch"
+        if op in (8, 9, 10, 11, 12, 13, 14, 15):
+            return "line"
+        if op == 28:
+            return "line" if (word & 63) == 2 else "bad"
+        if op in (32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46):
+            return "line"
+        return "bad"
+
+    def _emit_line(self, word, pc, out):
+        """Emit Python statements for one non-branch instruction. Writes to
+        $zero are dropped at compile time (the hardware discards them too)."""
+        op = word >> 26
+        rs = (word >> 21) & 31
+        rt = (word >> 16) & 31
+        rd = (word >> 11) & 31
+        sh = (word >> 6) & 31
+        fn = word & 63
+        imm = word & 0xFFFF
+        simm = imm - 0x10000 if imm & 0x8000 else imm
+        RL, VRB = self._ram_len, 0x04000000
+        VRE = VRB + self._vr_len
+        if op == 0:  # SPECIAL
+            if fn == 0:
+                if rd:
+                    out.append("R[%d] = (R[%d] << %d) & 0xFFFFFFFF" % (rd, rt, sh))
+            elif fn == 2:
+                if rd:
+                    out.append("R[%d] = R[%d] >> %d" % (rd, rt, sh))
+            elif fn == 3:
+                if rd:
+                    out.append("R[%d] = (s32(R[%d]) >> %d) & 0xFFFFFFFF" % (rd, rt, sh))
+            elif fn == 4:
+                if rd:
+                    out.append("R[%d] = (R[%d] << (R[%d] & 31)) & 0xFFFFFFFF" % (rd, rt, rs))
+            elif fn == 6:
+                if rd:
+                    out.append("R[%d] = R[%d] >> (R[%d] & 31)" % (rd, rt, rs))
+            elif fn == 7:
+                if rd:
+                    out.append("R[%d] = (s32(R[%d]) >> (R[%d] & 31)) & 0xFFFFFFFF" % (rd, rt, rs))
+            elif fn == 16:
+                if rd:
+                    out.append("R[%d] = cpu.hi" % rd)
+            elif fn == 17:
+                out.append("cpu.hi = R[%d]" % rs)
+            elif fn == 18:
+                if rd:
+                    out.append("R[%d] = cpu.lo" % rd)
+            elif fn == 19:
+                out.append("cpu.lo = R[%d]" % rs)
+            elif fn == 24:
+                out.append("_p = s32(R[%d]) * s32(R[%d])" % (rs, rt))
+                out.append("cpu.lo = _p & 0xFFFFFFFF")
+                out.append("cpu.hi = (_p >> 32) & 0xFFFFFFFF")
+            elif fn == 25:
+                out.append("_p = R[%d] * R[%d]" % (rs, rt))
+                out.append("cpu.lo = _p & 0xFFFFFFFF")
+                out.append("cpu.hi = (_p >> 32) & 0xFFFFFFFF")
+            elif fn == 26:
+                out.append("_a = s32(R[%d])" % rs)
+                out.append("_b = s32(R[%d])" % rt)
+                out.append("if _b:")
+                out.append("    _q = abs(_a) // abs(_b)")
+                out.append("    if (_a < 0) != (_b < 0): _q = -_q")
+                out.append("    cpu.lo = _q & 0xFFFFFFFF")
+                out.append("    cpu.hi = (_a - _q * _b) & 0xFFFFFFFF")
+            elif fn == 27:
+                out.append("if R[%d]:" % rt)
+                out.append("    cpu.lo = R[%d] // R[%d]" % (rs, rt))
+                out.append("    cpu.hi = R[%d] %% R[%d]" % (rs, rt))
+            elif fn in (32, 33):
+                if rd:
+                    out.append("R[%d] = (R[%d] + R[%d]) & 0xFFFFFFFF" % (rd, rs, rt))
+            elif fn in (34, 35):
+                if rd:
+                    out.append("R[%d] = (R[%d] - R[%d]) & 0xFFFFFFFF" % (rd, rs, rt))
+            elif fn == 36:
+                if rd:
+                    out.append("R[%d] = R[%d] & R[%d]" % (rd, rs, rt))
+            elif fn == 37:
+                if rd:
+                    out.append("R[%d] = R[%d] | R[%d]" % (rd, rs, rt))
+            elif fn == 38:
+                if rd:
+                    out.append("R[%d] = R[%d] ^ R[%d]" % (rd, rs, rt))
+            elif fn == 39:
+                if rd:
+                    out.append("R[%d] = (~(R[%d] | R[%d])) & 0xFFFFFFFF" % (rd, rs, rt))
+            elif fn == 42:
+                if rd:
+                    out.append("R[%d] = 1 if s32(R[%d]) < s32(R[%d]) else 0" % (rd, rs, rt))
+            elif fn == 43:
+                if rd:
+                    out.append("R[%d] = 1 if R[%d] < R[%d] else 0" % (rd, rs, rt))
+            elif fn == 10:
+                if rd:
+                    out.append("if R[%d] == 0: R[%d] = R[%d]" % (rt, rd, rs))
+            elif fn == 11:
+                if rd:
+                    out.append("if R[%d] != 0: R[%d] = R[%d]" % (rt, rd, rs))
+            return
+        if op in (8, 9):  # addi/addiu (no overflow trap, like the scalar core)
+            if rt:
+                out.append("R[%d] = (R[%d] + %d) & 0xFFFFFFFF" % (rt, rs, simm))
+            return
+        if op == 10:
+            if rt:
+                out.append("R[%d] = 1 if s32(R[%d]) < %d else 0" % (rt, rs, simm))
+            return
+        if op == 11:
+            if rt:
+                out.append("R[%d] = 1 if R[%d] < %d else 0" % (rt, rs, simm & 0xFFFFFFFF))
+            return
+        if op == 12:
+            if rt:
+                out.append("R[%d] = R[%d] & %d" % (rt, rs, imm))
+            return
+        if op == 13:
+            if rt:
+                out.append("R[%d] = R[%d] | %d" % (rt, rs, imm))
+            return
+        if op == 14:
+            if rt:
+                out.append("R[%d] = R[%d] ^ %d" % (rt, rs, imm))
+            return
+        if op == 15:
+            if rt:
+                out.append("R[%d] = %d" % (rt, (imm << 16) & 0xFFFFFFFF))
+            return
+        if op == 28:  # mul (Allegrex SPECIAL2)
+            if rd:
+                out.append("R[%d] = (s32(R[%d]) * s32(R[%d])) & 0xFFFFFFFF" % (rd, rs, rt))
+            return
+        # --- memory ops: inline RAM/VRAM fast path, helper fallback otherwise
+        addr = "R[%d]" % rs if simm == 0 else "(R[%d] + %d) & 0xFFFFFFFF" % (rs, simm)
+        if op == 35:  # lw
+            if rt:
+                out.append("_a = " + addr)
+                out.append("if _a < %d and not _a & 3:" % (RL - 3))
+                out.append("    R[%d] = int.from_bytes(ram[_a:_a + 4], 'little')" % rt)
+                out.append("elif %d <= _a < %d and not _a & 3:" % (VRB, VRE - 3))
+                out.append("    _o = _a - %d" % VRB)
+                out.append("    R[%d] = int.from_bytes(vram[_o:_o + 4], 'little')" % rt)
+                out.append("else:")
+                out.append("    R[%d] = fbl(35, _a, %d)" % (rt, pc))
+            return
+        if op in (33, 37):  # lh / lhu
+            if rt:
+                out.append("_a = " + addr)
+                out.append("if _a < %d and not _a & 1:" % (RL - 1))
+                out.append("    _v = int.from_bytes(ram[_a:_a + 2], 'little')")
+                out.append("elif %d <= _a < %d and not _a & 1:" % (VRB, VRE - 1))
+                out.append("    _o = _a - %d" % VRB)
+                out.append("    _v = int.from_bytes(vram[_o:_o + 2], 'little')")
+                out.append("else:")
+                out.append("    _v = fbl(%d, _a, %d)" % (op, pc))
+                if op == 33:
+                    out.append("R[%d] = _v | 0xFFFF0000 if _v & 0x8000 else _v" % rt)
+                else:
+                    out.append("R[%d] = _v" % rt)
+            return
+        if op in (32, 36):  # lb / lbu
+            if rt:
+                out.append("_a = " + addr)
+                out.append("if _a < %d:" % RL)
+                out.append("    _v = ram[_a]")
+                out.append("elif %d <= _a < %d:" % (VRB, VRE))
+                out.append("    _v = vram[_a - %d]" % VRB)
+                out.append("else:")
+                out.append("    _v = fbl(%d, _a, %d)" % (op, pc))
+                if op == 32:
+                    out.append("R[%d] = _v | 0xFFFFFF00 if _v & 0x80 else _v" % rt)
+                else:
+                    out.append("R[%d] = _v" % rt)
+            return
+        if op == 43:  # sw - value hoisted once; VRAM checked first (the
+            # display surface is where demo code stores most)
+            out.append("_a = " + addr)
+            out.append("_v = %s" % ("_Z4" if rt == 0 else "R[%d].to_bytes(4, 'little')" % rt))
+            out.append("if %d <= _a < %d and not _a & 3:" % (VRB, VRE - 3))
+            out.append("    _o = _a - %d" % VRB)
+            out.append("    vram[_o:_o + 4] = _v")
+            out.append("elif _a < %d and not _a & 3:" % (RL - 3))
+            out.append("    ram[_a:_a + 4] = _v")
+            out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
+            out.append("else:")
+            out.append("    fbs(43, _a, R[%d], %d)" % (rt, pc))
+            return
+        if op == 41:  # sh
+            out.append("_a = " + addr)
+            out.append("_v = %s" % ("_Z2" if rt == 0 else "R[%d].to_bytes(2, 'little')" % rt))
+            out.append("if %d <= _a < %d and not _a & 1:" % (VRB, VRE - 1))
+            out.append("    _o = _a - %d" % VRB)
+            out.append("    vram[_o:_o + 2] = _v")
+            out.append("elif _a < %d and not _a & 1:" % (RL - 1))
+            out.append("    ram[_a:_a + 2] = _v")
+            out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
+            out.append("else:")
+            out.append("    fbs(41, _a, R[%d], %d)" % (rt, pc))
+            return
+        if op == 40:  # sb
+            out.append("_a = " + addr)
+            out.append("_v = %s" % ("0" if rt == 0 else "R[%d] & 0xFF" % rt))
+            out.append("if %d <= _a < %d:" % (VRB, VRE))
+            out.append("    vram[_a - %d] = _v" % VRB)
+            out.append("elif _a < %d:" % RL)
+            out.append("    ram[_a] = _v")
+            out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
+            out.append("else:")
+            out.append("    fbs(40, _a, R[%d], %d)" % (rt, pc))
+            return
+        if op in (34, 38, 42, 46):  # lwl/lwr/swl/swr - rare, via helper
+            out.append("_a = " + addr)
+            if op in (34, 38):
+                if rt:
+                    out.append("R[%d] = fbx(%d, _a, R[%d], %d)" % (rt, word, rt, pc))
+            else:
+                out.append("fbx(%d, _a, R[%d], %d)" % (word, rt, pc))
+            return
+
+    # fallbacks used by compiled blocks for the cold paths -------------------
+    def _fb_load(self, op, addr, pc):
+        m = self.m
+        if op == 35:
+            return m.r32(addr)
+        if op in (33, 37):
+            v = m.r16(addr)
+            return (v | 0xFFFF0000) if (op == 33 and v & 0x8000) else v
+        if op == 32:
+            v = m.r8(addr)
+            return (v | 0xFFFFFF00) if v & 0x80 else v
+        if op == 36:
+            return m.r8(addr)
+        raise CpuError("bad load op %d at 0x%08X" % (op, pc))
+
+    def _fb_store(self, op, addr, val, pc):
+        if op == 43:
+            self.m.w32(addr, val)
+        elif op == 41:
+            self.m.w16(addr, val)
+        elif op == 40:
+            self.m.w8(addr, val)
+        else:
+            raise CpuError("bad store op %d at 0x%08X" % (op, pc))
+
+    def _fb_exotic(self, word, addr, val, pc):
+        m = self.m
+        op = word >> 26
+        base = addr & ~3
+        k = addr & 3
+        if op == 34:  # lwl
+            b = m.r32(base).to_bytes(4, "little")
+            part = b[0 : k + 1]
+            n = len(part)
+            v = (int.from_bytes(part, "little") << (8 * (4 - n))) & 0xFFFFFFFF
+            keep = (1 << (8 * (4 - n))) - 1
+            return (val & keep) | v
+        if op == 38:  # lwr
+            b = m.r32(base).to_bytes(4, "little")
+            part = b[k:4]
+            n = len(part)
+            v = int.from_bytes(part, "little")
+            keep = (0xFFFFFFFF ^ ((1 << (8 * n)) - 1)) & 0xFFFFFFFF
+            return (val & keep) | v
+        if op in (42, 46):  # swl / swr
+            if op == 42:
+                n = k + 1
+                cur = bytearray(m.r32(base).to_bytes(4, "little"))
+                vb = val.to_bytes(4, "little")
+                cur[0:n] = vb[4 - n : 4]
+            else:
+                n = 4 - k
+                cur = bytearray(m.r32(base).to_bytes(4, "little"))
+                vb = val.to_bytes(4, "little")
+                cur[k:4] = vb[0:n]
+            m.w32(base, int.from_bytes(bytes(cur), "little"))
+            cr = self._crange
+            if cr[0] <= base < cr[1]:
+                self._blocks.clear()
+            return 0
+        raise CpuError("bad exotic op at 0x%08X" % pc)
+
+    def _fb_exec(self, word, pc):
+        """Scalar fallback for degenerate delay slots (branch-in-branch)."""
+        return self._exec(word, pc)
+
+    def _memset_idiom(self, insns, pro_n, branch, dword, tgt):
+        """Detect the classic display-clear loop: sw value,0(base); addiu
+        base,base,+4; addiu cnt,cnt,-1; bne cnt,0 -> body start; nop delay
+        slot. Returns (base, cnt, value_reg, loop_len) or None. When it
+        matches, the whole loop compiles to ONE C-speed slice fill instead
+        of N Python iterations - the clear is ~93% of every demo frame."""
+        body = insns[pro_n:]
+        if len(body) != 3:
+            return None
+        bpc, bword = branch
+        if bword >> 26 != 5:      # must be bne
+            return None
+        if dword != 0:            # delay slot must be a nop
+            return None
+        w0, w1, w2 = body
+        if w0 >> 26 != 43:        # sw
+            return None
+        if w1 >> 26 != 9 or w2 >> 26 != 9:  # addiu
+            return None
+        base = (w0 >> 21) & 31
+        if ((w1 >> 21) & 31) != base or ((w1 >> 16) & 31) != base:
+            return None
+        s1 = (w1 & 0xFFFF) - 0x10000 if w1 & 0x8000 else w1 & 0xFFFF
+        if s1 != 4:
+            return None
+        cnt = (w2 >> 21) & 31
+        if ((w2 >> 16) & 31) != cnt:
+            return None
+        s2 = (w2 & 0xFFFF) - 0x10000 if w2 & 0x8000 else w2 & 0xFFFF
+        if s2 != -1:
+            return None
+        if ((bword >> 21) & 31) != cnt or ((bword >> 16) & 31) != 0:
+            return None           # branch must test the same counter
+        return base, cnt, (w0 >> 16) & 31, 5
+
+    def _compile_block(self, start_pc):
+        """Compile the straight-line run starting at start_pc (ends at the
+        first branch/jump/syscall, or after 128 instructions) into one
+        closure returning (next_pc, steps_used). Cached in self._blocks."""
+        m = self.m
+        M = 0xFFFFFFFF
+        lines = []
+        marks = []   # lines-index where each body instruction begins
+        insns = []   # word of each line (non-branch) instruction, in order
+        pc = start_pc
+        count = 0
+        branch = None   # (bpc, word)
+        sys_end = False
+        end_pc = start_pc
+        while True:
+            if count >= 128:
+                end_pc = pc
+                break
+            word = m.r32(pc)
+            cls = self._cls(word)
+            if cls == "bad":
+                raise CpuError(
+                    "unknown instruction 0x%08X (op=%d) at 0x%08X" % (word, word >> 26, pc)
+                )
+            if cls == "sys":
+                lines.append("cpu._sys(%d)" % pc)
+                count += 1
+                end_pc = pc + 4
+                sys_end = True
+                break
+            if cls == "branch":
+                branch = (pc, word)
+                break
+            marks.append(len(lines))
+            insns.append(word)
+            self._emit_line(word, pc, lines)
+            count += 1
+            pc += 4
+            end_pc = pc
+
+        fused = False
+        if branch is not None and not sys_end:
+            bpc, word = branch
+            op = word >> 26
+            rs = (word >> 21) & 31
+            rt = (word >> 16) & 31
+            fn = word & 63
+            imm = word & 0xFFFF
+            simm = imm - 0x10000 if imm & 0x8000 else imm
+            taken = (bpc + 4 + (simm << 2)) & M
+            fall = bpc + 8
+            count += 2  # the branch and its delay slot
+            cond = None
+            link = None
+            tgt = None
+            regjmp = None
+            if op == 2:  # j
+                tgt = ((bpc + 4) & 0xF0000000) | ((word & 0x03FFFFFF) << 2)
+            elif op == 3:  # jal
+                link = "R[31] = %d" % ((bpc + 8) & M)
+                tgt = ((bpc + 4) & 0xF0000000) | ((word & 0x03FFFFFF) << 2)
+            elif op == 4:
+                cond = "R[%d] == R[%d]" % (rs, rt)
+                tgt = taken
+            elif op == 5:
+                cond = "R[%d] != R[%d]" % (rs, rt)
+                tgt = taken
+            elif op == 6:
+                cond = "s32(R[%d]) <= 0" % rs
+                tgt = taken
+            elif op == 7:
+                cond = "s32(R[%d]) > 0" % rs
+                tgt = taken
+            elif op == 1:  # REGIMM: bltz/bgez/bltzal/bgezal
+                if rt in (16, 17):
+                    link = "R[31] = %d" % ((bpc + 8) & M)
+                cond = ("s32(R[%d]) < 0" if rt in (0, 16) else "s32(R[%d]) >= 0") % rs
+                tgt = taken
+            else:  # jr / jalr (SPECIAL fn 8 / 9)
+                if fn == 9:
+                    rd = (word >> 11) & 31
+                    link = "R[%d] = %d" % (rd if rd else 31, (bpc + 8) & M)
+                regjmp = "R[%d]" % rs
+            # condition is computed BEFORE the delay slot runs, exactly like
+            # the scalar core reads the registers at branch-execution time
+            if cond is not None:
+                lines.append("_c = 1 if %s else 0" % cond)
+            if link is not None:
+                lines.append(link)
+            if regjmp is not None:
+                lines.append("_t = %s & 0xFFFFFFFF" % regjmp)
+            dpc = bpc + 4
+            dword = m.r32(dpc)
+            dcls = self._cls(dword)
+            if dcls == "sys":
+                lines.append("cpu._sys(%d)" % dpc)
+            elif dcls == "branch":
+                # branch in a delay slot: architecturally unpredictable; run
+                # it through the scalar core and honor whatever it returns
+                lines.append("_r = fbx2(%d, %d)" % (dword, dpc))
+            else:
+                self._emit_line(dword, dpc, lines)
+            fused = (
+                cond is not None
+                and dcls == "line"
+                and start_pc <= tgt < bpc
+                and (tgt - start_pc) % 4 == 0
+            )
+            if not fused:
+                if dcls == "branch":
+                    if cond is not None:
+                        lines.append("if _c: return (%d, %d)" % (tgt, count))
+                        lines.append("if _r is None: return (%d, %d)" % (fall, count))
+                        lines.append("return (_r, %d)" % count)
+                    else:
+                        lines.append("if _r is None: return (%d, %d)" % (tgt, count))
+                        lines.append("return (_r, %d)" % count)
+                elif cond is not None:
+                    lines.append("if _c: return (%d, %d)" % (tgt, count))
+                    lines.append("return (%d, %d)" % (fall, count))
+                elif regjmp is not None:
+                    lines.append("return (_t, %d)" % count)
+                else:
+                    lines.append("return (%d, %d)" % (tgt, count))
+
+        ns = {
+            "R": self.r,
+            "ram": self.m.ram,
+            "vram": self.m.vram,
+            "cpu": self,
+            "blocks": self._blocks,
+            "cell": self._crange,
+            "fbl": self._fb_load,
+            "fbs": self._fb_store,
+            "fbx": self._fb_exotic,
+            "fbx2": self._fb_exec,
+            "s32": _s32,
+            "ce": CpuError,
+            "me": MemError,
+            "_Z4": b"\x00\x00\x00\x00",
+            "_Z2": b"\x00\x00",
+        }
+        hdr = (
+            "def _b(R=R, ram=ram, vram=vram, cpu=cpu, blocks=blocks, cell=cell, "
+            "fbl=fbl, fbs=fbs, fbx=fbx, fbx2=fbx2, s32=s32, ce=ce, me=me, "
+            "_Z4=_Z4, _Z2=_Z2):\n"
+        )
+        if fused:
+            # backward branch into this block: keep the whole loop inside one
+            # closure. Instructions before the branch target run once as a
+            # prologue; the loop body starts AT the target (otherwise the
+            # loop would re-run pre-loop setup every iteration).
+            pro_n = (tgt - start_pc) >> 2
+            k = marks[pro_n]
+            loop_count = count - pro_n
+            idiom = self._memset_idiom(insns, pro_n, branch, dword, tgt)
+            if idiom is not None:
+                # bulk fill: the do-while runs N = max(count,1) iterations;
+                # the whole run becomes one slice assignment (C memcpy) plus
+                # the register bookkeeping. The scalar loop would write each
+                # word and only then segfault if the range crossed out of a
+                # region - the bulk path raises without the partial write,
+                # which no real display code relies on.
+                base_r, cnt_r, val_r, loop_len = idiom
+                vexpr = "_Z4" if val_r == 0 else "R[%d].to_bytes(4, 'little')" % val_r
+                src = hdr + "".join("    " + l + "\n" for l in lines[:k])
+                src += "    _n = %d\n" % pro_n
+                src += "    _c0 = R[%d]\n" % cnt_r
+                # counter must be 1..4M: 0 would wrap 2^32 times (the scalar
+                # loop dies on its runaway guard) and >4M cannot fit any region
+                src += "    if not 0 < _c0 <= 4194304: raise ce('runaway bulk fill at 0x%08X')\n" % bpc
+                src += "    _nn = _c0\n"
+                src += "    _a = R[%d]\n" % base_r
+                src += "    _f = %s * _nn\n" % vexpr
+                src += "    if _a & 3: raise me('unaligned write32 at 0x%08X' % _a)\n"
+                src += "    if _a + _nn * 4 <= %d:\n" % self._ram_len
+                src += "        ram[_a:_a + _nn * 4] = _f\n"
+                src += "        if cell[0] < _a + _nn * 4 and cell[1] > _a: blocks.clear()\n"
+                src += "    elif 0x04000000 <= _a and _a + _nn * 4 <= %d:\n" % (0x04000000 + self._vr_len)
+                src += "        vram[_a - 0x04000000:_a + _nn * 4 - 0x04000000] = _f\n"
+                src += "    else:\n"
+                src += "        raise me('segfault: 0x%08X is not mapped' % _a)\n"
+                src += "    R[%d] = (_a + _nn * 4) & 0xFFFFFFFF\n" % base_r
+                src += "    R[%d] = (_c0 - _nn) & 0xFFFFFFFF\n" % cnt_r
+                src += "    _n += _nn * %d\n" % loop_count
+                src += "    return (%d, _n)\n" % fall
+            else:
+                src = hdr + "".join("    " + l + "\n" for l in lines[:k])
+                src += "    _n = %d\n" % pro_n
+                src += "    while True:\n"
+                src += "".join("        " + l + "\n" for l in lines[k:])
+                src += "        _n += %d\n" % loop_count
+                src += (
+                    "        if _n >= 20000000: raise ce('runaway backward loop at 0x%08X')\n"
+                    % bpc
+                )
+                src += "        if not _c: return (%d, _n)\n" % fall
+        else:
+            src = hdr + "".join("    " + l + "\n" for l in lines)
+            if branch is None:
+                src += "    return (%d, %d)\n" % (end_pc, count)
+        exec(src, ns)
+        self._last_src = src  # debugging aid: source of the last compiled block
+        blk = (ns["_b"], count)
+        self._blocks[start_pc] = blk
+        cr = self._crange
+        if start_pc < cr[0]:
+            cr[0] = start_pc
+        if start_pc + count * 4 > cr[1]:
+            cr[1] = start_pc + count * 4
+        return blk
+
+    @property
+    def block_count(self):
+        return len(self._blocks)
+
+    def run_frame(self, max_steps=50_000_000):
+        """Execute machine code until the next vsync syscall (frame boundary).
+        Runs on the block cache; with trace=True it uses the exact scalar
+        step() per instruction instead. Returns instructions executed."""
+        if not self.running:
+            return 0
+        self.frame_done = False
+        if self.trace:
+            n = 0
+            while not self.frame_done and self.running and n < max_steps:
+                self.step()
+                n += 1
+            return n
+        blocks = self._blocks
+        pc = self.pc
+        steps = 0
+        try:
+            while not self.frame_done and self.running:
+                if steps >= max_steps:
+                    raise CpuError(
+                        "frame did not finish within {} steps - runaway code?".format(max_steps)
+                    )
+                if pc & 3:
+                    raise CpuError("PC not aligned: 0x%08X" % pc)
+                blk = blocks.get(pc)
+                if blk is None:
+                    blk = self._compile_block(pc)
+                ret = blk[0]()
+                pc = ret[0]
+                steps += ret[1]
+        finally:
+            self.pc = pc & 0xFFFFFFFF
+            self.npc = (pc + 4) & 0xFFFFFFFF
+            self.steps += steps
+        return steps
 
 
 # ----------------------------------------------------------- disassembler ---
@@ -1434,16 +2075,89 @@ def vram_to_rows(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT):
     return rows
 
 
-def vram_to_ppm(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT):
-    """VRAM -> PPM bytes: what the tkinter window blits to screen each frame."""
-    rows = vram_to_rows(mem, w, h)
-    out = bytearray("P6\n{} {}\n255\n".format(w, h).encode("ascii"))
-    for row in rows:
-        for r, g, b in row:
-            out.append(r)
-            out.append(g)
-            out.append(b)
-    return bytes(out)
+# RGB565 -> RGB888 per-byte lookup tables. RGB565 stores little-endian pairs
+# (v0, v1): red lives only in v1, blue only in v0, and green splits into two
+# 3-bit fields that can be OR-ed back together plane-wise - so the whole
+# 565->888 conversion runs as bytes.translate + one big-int OR, all C speed.
+_RTAB = bytes(((i >> 3) * 255) // 31 for i in range(256))
+_BTAB = bytes(((i & 31) * 255) // 31 for i in range(256))
+_GA = bytes(((i >> 5) << 2) for i in range(256))
+_GB = bytes((((i & 7) << 5) | ((i >> 1) & 3)) for i in range(256))
+_ZTABS = {1: {i: chr(i) for i in range(256)}}
+
+
+def _zoom_table(zoom):
+    t = _ZTABS.get(zoom)
+    if t is None:
+        t = {i: chr(i) * zoom for i in range(256)}
+        _ZTABS[zoom] = t
+    return t
+
+
+def vram_to_ppm(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT, zoom=1):
+    """VRAM -> PPM bytes: what the tkinter window blits to screen each frame.
+    Pure bytes-object operations (translate / big-int OR / slice assignment),
+    so the whole conversion - including integer zoom - runs at C speed with
+    zero dependencies. Tk's photo handler decodes P6 natively."""
+    n = w * h
+    v = bytes(mem.vram[: n * 2])
+    evens = v[0::2]
+    odds = v[1::2]
+    rp = odds.translate(_RTAB)
+    bp = evens.translate(_BTAB)
+    ga = evens.translate(_GA)
+    gb = odds.translate(_GB)
+    gp = (int.from_bytes(ga, "big") | int.from_bytes(gb, "big")).to_bytes(n, "big")
+    if zoom == 1:
+        out = bytearray(3 * n)
+        out[0::3] = rp
+        out[1::3] = gp
+        out[2::3] = bp
+    else:
+        zw = w * zoom
+        t = _zoom_table(zoom)
+        rps = rp.decode("latin-1").translate(t).encode("latin-1")
+        gps = gp.decode("latin-1").translate(t).encode("latin-1")
+        bps = bp.decode("latin-1").translate(t).encode("latin-1")
+        if zoom % 2 == 0:
+            # fast path: repeat each row zoom/2 times, then double the whole
+            # plane with one buffer multiply - 2x fewer row copies (zoom=4:
+            # 408 slice copies instead of 816)
+            half = zoom // 2
+            r4 = bytearray(zw * h * half)
+            g4 = bytearray(zw * h * half)
+            b4 = bytearray(zw * h * half)
+            for y in range(h):
+                off = y * half * zw
+                src_r = rps[y * zw : (y + 1) * zw]
+                src_g = gps[y * zw : (y + 1) * zw]
+                src_b = bps[y * zw : (y + 1) * zw]
+                for k in range(half):
+                    o = off + k * zw
+                    r4[o : o + zw] = src_r
+                    g4[o : o + zw] = src_g
+                    b4[o : o + zw] = src_b
+            r4 *= 2
+            g4 *= 2
+            b4 *= 2
+        else:
+            r4 = bytearray(zw * h * zoom)
+            g4 = bytearray(zw * h * zoom)
+            b4 = bytearray(zw * h * zoom)
+            for y in range(h):
+                src_r = rps[y * zw : (y + 1) * zw]
+                src_g = gps[y * zw : (y + 1) * zw]
+                src_b = bps[y * zw : (y + 1) * zw]
+                for k in range(zoom):
+                    off = (y * zoom + k) * zw
+                    r4[off : off + zw] = src_r
+                    g4[off : off + zw] = src_g
+                    b4[off : off + zw] = src_b
+        out = bytearray(zw * h * zoom * 3)
+        out[0::3] = r4
+        out[1::3] = g4
+        out[2::3] = b4
+    return ("P6\n{} {}\n255\n".format(w * zoom, h * zoom)).encode("ascii") + bytes(out)
 
 
 def run_frames(cpu, frames, input_bits=0, max_steps=50_000_000):
@@ -1452,17 +2166,9 @@ def run_frames(cpu, frames, input_bits=0, max_steps=50_000_000):
     for _ in range(frames):
         if not cpu.running:
             return
-        cpu.frame_done = False
         if input_bits:
             cpu.m.w32(INPUT_ADDR, input_bits)
-        guard = 0
-        while not cpu.frame_done and cpu.running:
-            cpu.step()
-            guard += 1
-            if guard > max_steps:
-                raise CpuError(
-                    "frame did not finish within {} steps - runaway code?".format(max_steps)
-                )
+        cpu.run_frame(max_steps)
 
 
 # ----------------------------------------------------------------- cli ------
