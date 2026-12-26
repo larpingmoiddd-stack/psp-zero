@@ -16,12 +16,15 @@ This is not PPSSPP and does not pretend to be. It is the real foundation of an e
 | PARAM.SFO parser | works - pulls title, game ID, region out of retail images (this part of a PSP image is not encrypted) |
 | PNG codec | works - pure-Python decode (icons) + encode (screenshots), including Paeth filtering |
 | game icon on the emulator screen | works - press `O`, open one of your images, the game's ICON0 renders on the display |
+| EBOOT runner | works - homebrew `EBOOT.PBP`: PRX loader + relocations + ~100 SDK imports (HLE), runs real pspsdk machine code |
 | shell extras | pause, PNG screenshots, 1x-6x zoom, fullscreen, live FPS in the title bar |
 | terminal tools | `inspect`, `icon`, `sfo`, `dis`, `run` with `--trace` |
 
-## What it will NOT do (yet)
+## Running homebrew EBOOTs
 
-It will not run retail games. Their `EBOOT.BIN` executable is encrypted and the missing pieces are the hard ones: ELF loader + PSP OS syscall emulation (HLE), the GE (GPU) command processor, Atrac3+ audio. That is months of work, honestly stated. The `inspect` command tells you which images are encrypted.
+Press `O` in the shell and open a **homebrew `EBOOT.PBP`** (the kind pspsdk builds - `ms0:/PSP/GAME/<app>/EBOOT.PBP`). psp-zero loads it like the PSP kernel does: PBP container, PRX ELF segments at the real user base `0x08804000`, PSP relocations (`R_MIPS_32/26/HI16/LO16`), then `.lib.stub` import binding - every stub call becomes a Python-side implementation of the real SDK function (display, controls, threads, memory, files, power, time, stdio). Everything else - crt0, newlib printf internals, font rendering, game logic - runs as genuine machine code on the CPU core. Apps that draw straight to the framebuffer (RGB565/8888 via `sceDisplaySetFrameBuf`) render on the screen at up to 60 fps; the display, controls (arrows/WASD, `z`/`x`/`q`/`e` = cross/circle/square/triangle, Enter = start, Shift = select, `l`/`r` = shoulder) and `R` to restart all work in EBOOT mode. File I/O maps `ms0:/...` to a `memstick/` folder next to the EBOOT.
+
+Honest limits: apps that render through the GE/GPU (`sceGe*`, `sceGu*`) load and execute but the screen stays blank - the GE display-list processor is still on the roadmap. Retail games remain out of reach: their `EBOOT.BIN` is encrypted and the GE + Atrac3+ pieces are the hard ones. The `inspect` command tells you which images are encrypted.
 
 ## Install (Windows, no git needed)
 
@@ -74,9 +77,9 @@ The CPU core is pure Python and runs on a **block cache**: straight-line runs of
 
 ## Roadmap (in order)
 
-1. ELF loader + basic syscall HLE - run real *unencrypted homebrew* ELF files
-2. File I/O HLE (`sceIo*`) so homebrew can read its own data files
-3. GE display-list interpreter - homebrew 3D
+1. ~~ELF loader + basic syscall HLE~~ - **done**: real homebrew EBOOT.PBP files run (see above)
+2. ~~File I/O HLE (`sceIo*`)~~ - **done**: `ms0:/` maps to a host `memstick/` folder
+3. GE display-list interpreter - homebrew 3D (the big remaining piece)
 4. C core for speed (same instruction set, 100x the throughput)
 5. the deep end: retail EBOOT crypto - not promised, ever, casually
 
