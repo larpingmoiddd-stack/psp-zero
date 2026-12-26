@@ -42,7 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pspzero as pz  # noqa: E402
 
 # demo display is 120x68; the window scales it up like a chunky retro screen
-ZOOM = 4
+DEFAULT_ZOOM = 4
 
 KEYBITS = {
     "Left": 1,
@@ -81,12 +81,16 @@ def _raise_timer_resolution():
 class Shell:
     def __init__(self, root):
         self.root = root
-        root.title("psp-zero - from-scratch PSP lab")
+        root.title("psp-zero")
         root.configure(bg="#08080e")
+        self.zoom = DEFAULT_ZOOM
+        self.paused = False
+        self.current = "starfield"
+        self._full = False
         self.canvas = tk.Canvas(
             root,
-            width=pz.DEMO_WIDTH * ZOOM,
-            height=pz.DEMO_HEIGHT * ZOOM,
+            width=pz.DEMO_WIDTH * self.zoom,
+            height=pz.DEMO_HEIGHT * self.zoom,
             bg="#000000",
             highlightthickness=0,
         )
@@ -102,7 +106,7 @@ class Shell:
         self.status.pack(pady=(0, 2))
         self.help = tk.Label(
             root,
-            text="1 starfield   2 pong   O open ISO   Esc quit      (in pong: arrows / WASD move your paddle)",
+            text="1 starfield   2 pong   3 plasma   O open ISO   Space pause   P screenshot   +/- zoom   F fullscreen   R restart   Esc quit",
             fg="#4a4a62",
             bg="#08080e",
             font=("Consolas", 9),
@@ -127,8 +131,19 @@ class Shell:
             root.bind("<KeyRelease-{}>".format(key), self._key_up)
         root.bind("<KeyPress-1>", lambda e: self.load_demo("starfield"))
         root.bind("<KeyPress-2>", lambda e: self.load_demo("pong"))
+        root.bind("<KeyPress-3>", lambda e: self.load_demo("plasma"))
         root.bind("<KeyPress-o>", lambda e: self.open_iso())
         root.bind("<KeyPress-O>", lambda e: self.open_iso())
+        root.bind("<KeyPress-space>", lambda e: self._toggle_pause())
+        root.bind("<KeyPress-p>", lambda e: self._screenshot())
+        root.bind("<KeyPress-P>", lambda e: self._screenshot())
+        root.bind("<KeyPress-plus>", lambda e: self._set_zoom(self.zoom + 1))
+        root.bind("<KeyPress-equal>", lambda e: self._set_zoom(self.zoom + 1))
+        root.bind("<KeyPress-minus>", lambda e: self._set_zoom(self.zoom - 1))
+        root.bind("<KeyPress-f>", lambda e: self._toggle_fullscreen())
+        root.bind("<KeyPress-F>", lambda e: self._toggle_fullscreen())
+        root.bind("<KeyPress-r>", lambda e: self.load_demo(self.current))
+        root.bind("<KeyPress-R>", lambda e: self.load_demo(self.current))
         root.bind("<Escape>", lambda e: root.destroy())
 
         self.load_demo("starfield")
@@ -158,12 +173,15 @@ class Shell:
         self.cpu = pz.MIPS(self.mem)
         self.cpu.start(pz.LOAD_BASE + info["entry"])
         self.info = info
+        self.current = name
+        self.paused = False
         self.iso_info = None
         self._fps_t0 = time.monotonic()
         self._fps_frames = 0
         self._steps0 = 0
         self.frames = 0
         self._next_tick = None
+        self.root.title("psp-zero - {}".format(name))
         self._status("running: {}  (hand-assembled MIPS, {}x{} @ {} fps)".format(
             name, info["width"], info["height"], info["fps"]
         ))
@@ -227,6 +245,7 @@ class Shell:
                     v[va + 1] = px >> 8
                     va += 2
         self.iso_info = (title, tid, os.path.basename(path))
+        self.root.title("psp-zero - {}".format(title))
         self._status(
             "{}  [{}]  -  image parsed: ISO9660/CSO + PARAM.SFO + PNG icon, all from scratch".format(
                 title, tid
@@ -259,6 +278,7 @@ class Shell:
             return
         info = self.info or {"width": pz.DEMO_WIDTH, "height": pz.DEMO_HEIGHT}
         w, h = info["width"], info["height"]
+        zoom = self.zoom
         mode = self._ppm_mode
         if mode == "png":
             # last-resort path for Tk builds that reject PPM data entirely:
@@ -267,12 +287,12 @@ class Shell:
             body = ppm[ppm.index(b"255\n") + 4 :]
             png = pz.encode_png_flat(w, h, body, level=1)
             img = tk.PhotoImage(data=base64.b64encode(png))
-            if ZOOM != 1:
-                img = img.zoom(ZOOM, ZOOM)
+            if zoom != 1:
+                img = img.zoom(zoom, zoom)
             self.photo = img
             self.canvas.itemconfig(self.img_id, image=img)
             return
-        ppm = pz.vram_to_ppm(self.mem, w, h, ZOOM)
+        ppm = pz.vram_to_ppm(self.mem, w, h, zoom)
         data = ppm if mode == "raw" else base64.b64encode(ppm)
         if self.photo is None:
             self.photo = tk.PhotoImage(data=data)
@@ -280,8 +300,62 @@ class Shell:
             self.photo.configure(data=data)  # reuse the image, no re-alloc
         self.canvas.itemconfig(self.img_id, image=self.photo)
 
+    # ------------------------------------------------------------ extra ----
+    def _toggle_pause(self):
+        if self.cpu is None:
+            return
+        self.paused = not self.paused
+        if self.paused:
+            self.root.title("psp-zero - {} (paused)".format(self.current))
+            self._status("paused - press Space to resume")
+        else:
+            self._next_tick = None
+            self._fps_t0 = time.monotonic()
+            self._fps_frames = 0
+            self._steps0 = self.cpu.steps
+            self.root.title("psp-zero - {}".format(self.current))
+            self._status("running: {}  ({}x{} @ {} fps)".format(
+                self.current, self.info["width"], self.info["height"], self.info["fps"]
+            ))
+
+    def _screenshot(self):
+        """Save the current VRAM frame as a PNG (pure-python encoder)."""
+        if self.mem is None:
+            return
+        info = self.info or {"width": pz.DEMO_WIDTH, "height": pz.DEMO_HEIGHT}
+        png = pz.encode_png(pz.vram_to_rows(self.mem, info["width"], info["height"]))
+        pictures = os.path.join(os.path.expanduser("~"), "Pictures")
+        target = pictures if os.path.isdir(pictures) else os.path.expanduser("~")
+        path = os.path.join(target, "pspzero-{}.png".format(time.strftime("%Y%m%d-%H%M%S")))
+        try:
+            with open(path, "wb") as f:
+                f.write(png)
+        except OSError as e:
+            self._status("screenshot failed: {}".format(e), error=True)
+            return
+        self._status("screenshot saved: " + path)
+
+    def _set_zoom(self, z):
+        z = max(1, min(6, int(z)))
+        if z == self.zoom:
+            return
+        self.zoom = z
+        self.canvas.config(width=pz.DEMO_WIDTH * z, height=pz.DEMO_HEIGHT * z)
+        self.photo = None  # force re-create at the new pixel size
+        self._blit()
+
+    def _toggle_fullscreen(self):
+        self._full = not self._full
+        try:
+            self.root.attributes("-fullscreen", self._full)
+        except tk.TclError:
+            self._full = False
+
     def _pump(self):
         """Run exactly one display frame's worth of machine code, then draw."""
+        if self.paused:
+            self.root.after(33, self._pump)
+            return
         now = time.monotonic()
         if self.cpu is not None and self.info is not None:
             bits = self._input_bits()
@@ -299,6 +373,7 @@ class Shell:
             if now - self._fps_t0 >= 0.5:
                 fps = self._fps_frames / (now - self._fps_t0)
                 inst = (self.cpu.steps - self._steps0) / max(1, self._fps_frames)
+                self.root.title("psp-zero - {} - {:.1f} fps".format(self.info["name"], fps))
                 self._status(
                     "running: {}   {:5.1f} fps   {:.1f}k inst/frame   {} blocks".format(
                         self.info["name"], fps, inst / 1000.0, self.cpu.block_count
