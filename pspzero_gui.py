@@ -18,6 +18,10 @@ Speed story (no dependencies, still pure tkinter):
   - the blit converts RGB565 VRAM -> a P6 PPM entirely with C-speed bytes ops
     (pspzero.vram_to_ppm) and re-feeds one persistent tk.PhotoImage via
     configure(data=...), so Tk never re-allocates and never zlib-inflates
+  - fullscreen blits stay cheap: the shell feeds a 1x photo (a ~24 KB PPM)
+    and lets Tk scale it in C - via photo copy -zoom on Tk >= 8.7 (one call,
+    persistent display photo) or photo.zoom() on Tk 8.6 - so the multi-
+    megabyte fullscreen PPM is never built or re-parsed per frame
   - frames are paced against an absolute clock: when a frame lands late the
     next one runs immediately and the clock catches up over the following
     frames, so a slow stretch degrades to work-bound speed instead of
@@ -114,13 +118,19 @@ class Shell:
         self.help.pack(pady=(0, 8))
 
         self.keys = set()
-        self.photo = None
+        self.photo = None      # display-sized photo (persistent)
+        self.small = None      # 1x photo for the copy-zoom blit path
+        self._small_size = None
+        self._photo_size = None
         self.info = None
         self.cpu = None
         self.mem = None
         self.frames = 0
         self.iso_info = None  # set when an ISO is opened
         self._ppm_mode = self._probe_photo_format()
+        self._copy_zoom = self._probe_copy_zoom()
+        self._zoom_saved = self.zoom
+        self._fit_k = self.zoom  # largest zoom that fits the screen
         self._next_tick = None
         self._fps_t0 = time.monotonic()
         self._fps_frames = 0
@@ -144,7 +154,7 @@ class Shell:
         root.bind("<KeyPress-F>", lambda e: self._toggle_fullscreen())
         root.bind("<KeyPress-r>", lambda e: self.load_demo(self.current))
         root.bind("<KeyPress-R>", lambda e: self.load_demo(self.current))
-        root.bind("<Escape>", lambda e: root.destroy())
+        root.bind("<Escape>", lambda e: self._esc())
 
         self.load_demo("starfield")
 
@@ -273,6 +283,22 @@ class Shell:
             pass
         return "png"
 
+    def _probe_copy_zoom(self):
+        """Tk 8.7+ / 9 can scale while copying photos (-zoom): one C call
+        blits the 1x photo into the display photo, so a fullscreen frame
+        costs a tiny 1x PPM re-feed instead of a multi-megabyte zoomed one.
+        Tk 8.6 rejects the option -> caller uses the photo.zoom() path,
+        which is nearly as fast."""
+        try:
+            src = tk.PhotoImage(width=2, height=2)
+            dst = tk.PhotoImage(width=4, height=4)
+            self.root.tk.call(
+                dst, "copy", src, "-zoom", 2, 2, "-compositingrule", "set"
+            )
+            return True
+        except tk.TclError:
+            return False
+
     def _blit(self):
         if self.mem is None:
             return
@@ -292,12 +318,46 @@ class Shell:
             self.photo = img
             self.canvas.itemconfig(self.img_id, image=img)
             return
-        ppm = pz.vram_to_ppm(self.mem, w, h, zoom)
+        if self._copy_zoom:
+            # fast path: 1x PPM (~24 KB) into a small photo, then ONE C call
+            # scales it into the persistent display photo. The zoomed PPM
+            # (megabytes per frame in fullscreen) is never built or parsed.
+            if self._small_size != (w, h):
+                self._small_size = (w, h)
+                self.small = None
+            ppm = pz.vram_to_ppm(self.mem, w, h, 1)
+            data = ppm if mode == "raw" else base64.b64encode(ppm)
+            if self.small is None:
+                self.small = tk.PhotoImage(data=data)
+            else:
+                self.small.configure(data=data)  # reuse, no re-alloc
+            disp = (w * zoom, h * zoom)
+            if self.photo is None or self._photo_size != disp:
+                self._photo_size = disp
+                self.photo = tk.PhotoImage(width=disp[0], height=disp[1])
+            self.root.tk.call(
+                self.photo, "copy", self.small,
+                "-zoom", zoom, zoom, "-compositingrule", "set",
+            )
+            self.canvas.itemconfig(self.img_id, image=self.photo)
+            return
+        # Tk 8.6 path: feed the 1x photo (tiny PPM), let Tk scale it with
+        # photo.zoom() - C-speed scale, one fresh image per frame. Fullscreen
+        # stays ~60 fps this way; re-feeding a zoomed PPM instead would cap
+        # the frame rate at ~30 (a 5 MB PPM per frame is parse-bound).
+        if self._small_size != (w, h):
+            self._small_size = (w, h)
+            self.small = None
+        ppm = pz.vram_to_ppm(self.mem, w, h, 1)
         data = ppm if mode == "raw" else base64.b64encode(ppm)
-        if self.photo is None:
-            self.photo = tk.PhotoImage(data=data)
+        if self.small is None:
+            self.small = tk.PhotoImage(data=data)
         else:
-            self.photo.configure(data=data)  # reuse the image, no re-alloc
+            self.small.configure(data=data)  # reuse, no re-alloc
+        if zoom == 1:
+            self.photo = self.small
+        else:
+            self.photo = self.small.zoom(zoom, zoom)
         self.canvas.itemconfig(self.img_id, image=self.photo)
 
     # ------------------------------------------------------------ extra ----
@@ -336,7 +396,10 @@ class Shell:
         self._status("screenshot saved: " + path)
 
     def _set_zoom(self, z):
-        z = max(1, min(6, int(z)))
+        # fullscreen zoom caps at the screen-fit zoom: anything bigger just
+        # pushes part of the display offscreen
+        hi = self._fit_k if self._full else 6
+        z = max(1, min(hi, int(z)))
         if z == self.zoom:
             return
         self.zoom = z
@@ -344,12 +407,57 @@ class Shell:
         self.photo = None  # force re-create at the new pixel size
         self._blit()
 
+    def _fit_zoom(self):
+        """Largest integer zoom that fills the screen (crisp nearest-neighbour
+        pixels, no blur), then resize the canvas for it."""
+        info = self.info or {"width": pz.DEMO_WIDTH, "height": pz.DEMO_HEIGHT}
+        w, h = info["width"], info["height"]
+        sw = max(1, self.root.winfo_screenwidth())
+        sh = max(1, self.root.winfo_screenheight())
+        k = max(1, min(sw // w, sh // h, 32))
+        self._fit_k = k
+        if k != self.zoom:
+            self.zoom = k
+            self.photo = None  # re-create the display photo at the new size
+        self.canvas.config(width=w * k, height=h * k)
+        self._blit()
+
     def _toggle_fullscreen(self):
-        self._full = not self._full
+        self._set_full(not self._full)
+
+    def _set_full(self, on):
+        if on == self._full:
+            return
         try:
-            self.root.attributes("-fullscreen", self._full)
+            self.root.attributes("-fullscreen", on)
+            self._full = on
         except tk.TclError:
-            self._full = False
+            self._full = False  # wm without fullscreen support: stay windowed
+            return
+        if self._full:
+            self._zoom_saved = self.zoom
+            # drop the chrome so the display owns the whole screen
+            self.status.pack_forget()
+            self.help.pack_forget()
+            self.canvas.pack_forget()
+            self.canvas.pack(expand=True)  # centers the display
+            self._fit_zoom()
+        else:
+            self.canvas.pack_forget()
+            self.canvas.pack(padx=8, pady=(8, 2))
+            self.status.pack(pady=(0, 2))
+            self.help.pack(pady=(0, 8))
+            z = self._zoom_saved
+            self.zoom = z
+            self.canvas.config(width=pz.DEMO_WIDTH * z, height=pz.DEMO_HEIGHT * z)
+            self.photo = None
+            self._blit()
+
+    def _esc(self):
+        if self._full:
+            self._set_full(False)
+        else:
+            self.root.destroy()
 
     def _pump(self):
         """Run exactly one display frame's worth of machine code, then draw."""
