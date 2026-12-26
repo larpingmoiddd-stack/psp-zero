@@ -6,8 +6,10 @@ A real window with a real display: the MIPS CPU core executes machine code,
 the code writes RGB565 pixels into VRAM at 0x04000000 (the PSP's real VRAM
 base), and this window blits that VRAM to your screen, vsync-paced at the
 demo's refresh rate. Keyboard maps to PSP-style inputs. Press O to open one
-of your own PSP game images (.iso / .cso) - the shell parses it and renders
-the game's icon and metadata on the emulator display.
+of your own PSP game images (.iso / .cso) or an EBOOT.PBP - images parse and
+boot: the disc's EBOOT.BIN is kirk-decrypted (ported from the open-source
+libkirk / pspdecrypt implementations) and its ELF runs with HLE SDK services,
+while homebrew PBPs load the same way they always did.
 
 Speed story (no dependencies, still pure tkinter):
   - the CPU runs on a block cache (see pspzero.MIPS.run_frame): straight-line
@@ -189,12 +191,21 @@ class Shell:
         return b
 
     # ------------------------------------------------------------- load ----
+    def _cancel_pumps(self):
+        """Cancel every scheduled frame pump. Switching programs while old
+        pumps are pending makes two pumps drive one CPU - the second pump's
+        run_frame restarts mid-frame and can spin inside a compiled block."""
+        for aid in self.root.tk.call('after', 'info'):
+            self.root.after_cancel(aid)
+        self._next_tick = None
+
     def load_demo(self, name):
         try:
             info, code = pz.build_demo(name)
         except Exception as e:  # pragma: no cover
             self._status("error: {}".format(e), error=True)
             return
+        self._cancel_pumps()
         self.mem = pz.Memory()
         self.mem.ram[pz.LOAD_BASE : pz.LOAD_BASE + len(code)] = code
         self.cpu = pz.MIPS(self.mem)
@@ -235,15 +246,33 @@ class Shell:
             self._load_iso(path)
 
     def _load_eboot(self, path):
-        """Open a real homebrew EBOOT.PBP: PBP container -> PRX ELF -> load
-        + relocations + import binding, then run it with HLE SDK services."""
+        """Open an EBOOT.PBP: PBP container -> ELF (kirk-decrypted when the
+        payload is a ~PSP module) -> load + relocations + import binding,
+        then run it with HLE SDK services."""
         try:
             with open(path, "rb") as f:
                 pbp = pz.parse_pbp(f.read())
+        except Exception as e:
+            self._status("could not load EBOOT: {}".format(e), error=True)
+            return
+        title = None
+        if pbp.get("sfo"):
+            try:
+                title = str(pz.parse_sfo(pbp["sfo"]).get("TITLE"))
+            except Exception:
+                pass
+        if not self._start_eboot(pbp["elf"], title, path,
+                                 pbp.get("eboot_info"),
+                                 root_dir=os.path.dirname(os.path.abspath(path))):
+            return
+
+    def _start_eboot(self, elf, title, path, dinfo=None, root_dir=None):
+        """Shared boot path for PBP and ISO modules: load the ELF, wire the
+        CPU + HLE and start the frame pump. Returns True on success."""
+        self._cancel_pumps()
+        try:
             self.mem = pz.Memory()
-            einfo = pz.load_psp_elf(
-                self.mem, pbp["elf"],
-                root_dir=os.path.dirname(os.path.abspath(path)))
+            einfo = pz.load_psp_elf(self.mem, elf, root_dir=root_dir)
             self.cpu = pz.MIPS(self.mem)
             self.hle = einfo["hle"]
             self.hle.cpu = self.cpu
@@ -251,21 +280,20 @@ class Shell:
             self.cpu.start(einfo["entry"])
             self.cpu.r[29] = pz.PSP_STACK_TOP - 64
         except Exception as e:
-            self._status("could not load EBOOT: {}".format(e), error=True)
-            return
-        title = einfo["module"]
-        if pbp.get("sfo"):
-            try:
-                sfo = pz.parse_sfo(pbp["sfo"])
-                title = str(sfo.get("TITLE", title))
-            except Exception:
-                pass
+            self._status("could not load module: {}".format(e), error=True)
+            # pumps were cancelled - fall back to a known-good demo loop
+            self.load_demo(self.current if self.current in pz.DEMO_NAMES
+                           else "starfield")
+            return False
+        module = einfo["module"]
+        if not title:
+            title = module
         self._eboot_path = path
         self.info = {"width": pz.PSP_FW_WIDTH, "height": pz.PSP_FW_HEIGHT,
                      "fps": 60, "name": title, "input_addr": 0}
         self.current = title
         self.paused = False
-        self.iso_info = (title, einfo["module"], os.path.basename(path))
+        self.iso_info = (title, module, os.path.basename(path))
         self._fps_t0 = time.monotonic()
         self._fps_frames = 0
         self._steps0 = 0
@@ -278,6 +306,11 @@ class Shell:
         note = ""
         if self.hle.uses_ge:
             note = "  (uses 3D GE - screen may stay blank)"
+        kind = (dinfo or {}).get("decrypted") or ""
+        if kind.startswith("_decrypt"):
+            note = "  kirk-decrypted (tag 0x%08X)," % (dinfo["tag"]) + note
+        elif kind and kind != "plain elf":
+            note = "  {},".format(kind) + note
         self.root.title("psp-zero - {}".format(title))
         self._status(
             "EBOOT: {}  -  {} imports bound, PRX loaded + relocated{}".format(
@@ -285,6 +318,7 @@ class Shell:
             )
         )
         self._pump()
+        return True
 
     def _load_iso(self, path):
         try:
@@ -302,7 +336,16 @@ class Shell:
         except Exception as e:
             self._status("could not read image: {}".format(e), error=True)
             return
+        # try to boot the disc's EBOOT.BIN (kirk-decrypted for retail images)
+        boot_err = ""
+        try:
+            elf, dinfo = pz.iso_load_eboot(iso)
+        except pz.IsoError as e:
+            elf, dinfo, boot_err = None, None, str(e)
+        if elf is not None and self._start_eboot(elf, title, path, dinfo):
+            return
         # draw the icon onto the emulator's own display, centered
+        self._cancel_pumps()
         w, h = pz.DEMO_WIDTH, pz.DEMO_HEIGHT
         self.mem = pz.Memory()
         self.cpu = None
@@ -335,9 +378,12 @@ class Shell:
                     va += 2
         self.iso_info = (title, tid, os.path.basename(path))
         self.root.title("psp-zero - {}".format(title))
+        extra = ""
+        if boot_err:
+            extra = "  EBOOT: {}".format(boot_err)
         self._status(
-            "{}  [{}]  -  image parsed: ISO9660/CSO + PARAM.SFO + PNG icon, all from scratch".format(
-                title, tid
+            "{}  [{}]  -  image parsed: ISO9660/CSO + PARAM.SFO + PNG icon, all from scratch{}".format(
+                title, tid, extra
             )
         )
         self._next_tick = None
