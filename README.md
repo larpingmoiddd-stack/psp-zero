@@ -62,7 +62,7 @@ pspzero-cli run demo pong --frames 300 --trace   CPU trace, instruction by instr
 
 ## Performance honesty
 
-The CPU core is pure Python: roughly 1 million instructions per second (machine-dependent). A frame here is ~20-60k instructions, so the demos hold ~35-60 fps in the window. A real game is 100-1000x that - a C core is on the roadmap, Python is for readable learning.
+The CPU core is pure Python and runs on a **block cache**: straight-line runs of machine code compile to Python closures on first execution, backward branches become internal loops, and the classic display-clear loop (`sw` / `addiu` / `addiu` / `bne`) compiles to **one C-speed slice fill** instead of thousands of Python iterations. A demo frame is ~20k instructions and costs ~0.1-0.3 ms of CPU - roughly 10-20 million instructions per second on the block cache (machine-dependent). The window paces frames against an absolute clock with catch-up (a slow stretch degrades to work-bound speed, never work-plus-a-stacked-wait), and on Windows the shell raises the OS timer resolution to 1 ms because Tcl's `after()` otherwise overshoots by up to a full ~15.6 ms clock quantum. A real retail game is still 100-1000x this workload - a C core is on the roadmap, Python is for readable learning.
 
 ## Roadmap (in order)
 
