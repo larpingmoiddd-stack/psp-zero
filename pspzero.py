@@ -16,10 +16,14 @@ here is written against the raw formats:
 
 Homebrew EBOOTs run for real: press O and open a homebrew EBOOT.PBP - the PRX
 loader + relocations + ~100 PSP SDK imports (HLE) execute genuine compiler-built
-MIPS code. Retail games stay out of reach (their EBOOT.BIN is encrypted, and the
-GE/GPU is still on the roadmap). See README for details and the roadmap.
+MIPS code. Encrypted EBOOT.BINs decrypt too: the PSP's kirk crypto engine is
+ported from the open-source implementations (libkirk / pspdecrypt), so retail
+and PSN payloads unpack to their ELF - what still limits retail games is the
+GE/GPU and the rest of the SDK, not the crypto. See README for details.
 
 Usage (terminal tools):
+  pspzero.py boot GAME.iso               decrypt + boot a game's EBOOT.BIN
+  pspzero.py boot EBOOT.PBP --frames 120 run a homebrew / PSN EBOOT headless
   pspzero.py inspect GAME.iso            image type, file tree, metadata
   pspzero.py icon GAME.iso --save DIR    render the game icon in the terminal
   pspzero.py sfo GAME.iso                full PARAM.SFO dump
@@ -29,6 +33,7 @@ Usage (terminal tools):
 """
 
 import argparse
+import hashlib
 import os
 import struct
 import sys
@@ -3824,14 +3829,1138 @@ def _mt19937(seed):
     return lambda: next(g)
 
 
+# ======================================================= kirk decryption ====
+# The PSP's crypto engine ("kirk") and the encrypted-module loader, ported
+# from open source implementations:
+#   - kirk engine: Draan kirk-engine as vendored in PPSSPP (ext/libkirk),
+#     GPLv3 - keyvault, kirk1 key, CMD1 / CMD7 semantics
+#   - module decryption: pspdecrypt PrxDecrypter.cpp (John-K fork), GPLv2+ -
+#     ~PSP header layout, per-tag key tables, decrypt types 0 / 1 / 2
+#   - loader flow: PPSSPP sceKernelModule.cpp - how a decrypted ~PSP module
+#     becomes an ELF (gzip payload, or a plain ELF behind the header)
+# Everything is pure Python on the stdlib: AES-128 is implemented from
+# scratch (tables generated from GF(2^8) math, no hardcoded S-box), SHA-1
+# comes from hashlib. This is what lets retail EBOOT.BIN payloads - the
+# ones the PSP ships encrypted - unpack into a loadable ELF.
+
+PSP_MAGIC = b"~PSP"
+PSP_HEADER_SIZE = 0x150  # ~PSP module header
+
+
+def _build_aes_tables():
+    """Generate every AES-128 lookup table from GF(2^8) math (poly 0x11B).
+
+    Returns (sbox, inv_sbox, te0..te3, td0..td3) with te*/td* as u32 T-tables
+    (MSB-first packing, rotation-baked for MixColumns / InvMixColumns)."""
+    # log/antilog over GF(2^8), generator 3 (2 is not primitive here)
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x = x ^ ((x << 1) ^ 0x11B if x & 0x80 else (x << 1)) & 0x1FF
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+
+    def mul(a, b):
+        if a == 0 or b == 0:
+            return 0
+        return exp[log[a] + log[b]]
+
+    def rotl8(v, n):
+        return ((v << n) | (v >> (8 - n))) & 0xFF
+
+    sbox = bytearray(256)
+    for i in range(256):
+        inv = exp[255 - log[i]] if i else 0
+        sbox[i] = (inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3)
+                   ^ rotl8(inv, 4) ^ 0x63)
+    inv_sbox = bytearray(256)
+    for i, s in enumerate(sbox):
+        inv_sbox[s] = i
+
+    te0 = [0] * 256
+    for i, s in enumerate(sbox):
+        te0[i] = ((mul(s, 2) << 24) | (s << 16) | (s << 8) | mul(s, 3))
+    te1 = [((v & 0xFF) << 24) | (v >> 8) for v in te0]
+    te2 = [((v & 0xFFFF) << 16) | (v >> 16) for v in te0]
+    te3 = [((v & 0xFFFFFF) << 8) | (v >> 24) for v in te0]
+
+    td0 = [0] * 256
+    for i, s in enumerate(inv_sbox):
+        td0[i] = ((mul(s, 14) << 24) | (mul(s, 9) << 16)
+                  | (mul(s, 13) << 8) | mul(s, 11))
+    td1 = [((v & 0xFF) << 24) | (v >> 8) for v in td0]
+    td2 = [((v & 0xFFFF) << 16) | (v >> 16) for v in td0]
+    td3 = [((v & 0xFFFFFF) << 8) | (v >> 24) for v in td0]
+    return (bytes(sbox), bytes(inv_sbox), te0, te1, te2, te3,
+            td0, td1, td2, td3)
+
+
+_AES_SBOX, _AES_INV_SBOX, _TE0, _TE1, _TE2, _TE3, _TD0, _TD1, _TD2, _TD3 = (
+    _build_aes_tables())
+_AES_SBOX_B = bytes(_AES_SBOX)
+_AES_INV_SBOX_B = bytes(_AES_INV_SBOX)
+_AES_RCON = [0x00, 0x01]  # indexed by i//4; Rcon[1]=01, doubling after
+while len(_AES_RCON) < 12:
+    r = _AES_RCON[-1]
+    _AES_RCON.append(((r << 1) ^ 0x11B) & 0xFF if r & 0x80 else (r << 1) & 0xFF)
+
+
+class Aes128:
+    """AES-128 block cipher: key schedule + encrypt/decrypt one 16-byte
+    block, plus zero-IV CBC and CMAC - exactly the modes kirk uses."""
+
+    def __init__(self, key):
+        if len(key) != 16:
+            raise ValueError("AES-128 key must be 16 bytes")
+        # key schedule: 44 u32 words, each word = one column (MSB = row 0)
+        w = [int.from_bytes(key[i * 4:i * 4 + 4], "big") for i in range(4)]
+        for i in range(4, 44):
+            v = w[i - 1]
+            if i % 4 == 0:
+                v = ((v << 8) | (v >> 24)) & 0xFFFFFFFF  # RotWord
+                v = (_AES_SBOX[(v >> 24) & 0xFF] << 24
+                     | _AES_SBOX[(v >> 16) & 0xFF] << 16
+                     | _AES_SBOX[(v >> 8) & 0xFF] << 8
+                     | _AES_SBOX[v & 0xFF])  # SubWord
+                v ^= _AES_RCON[i // 4] << 24
+            w.append((w[i - 4] ^ v) & 0xFFFFFFFF)
+        self.ek = w
+        # decrypt schedule: reversed groups, middle ones fed through
+        # InvMixColumns (the equivalent inverse cipher, FIPS-197 5.3.5)
+        dk = [w[(10 - r) * 4 + c] for r in range(11) for c in range(4)]
+        for g in range(1, 10):
+            for c in range(4):
+                dk[g * 4 + c] = self._inv_mix_word(dk[g * 4 + c])
+        self.dk = dk
+
+    def _inv_mix_word(self, wv):
+        a = [(wv >> s) & 0xFF for s in (24, 16, 8, 0)]
+        exp, log = _AES_MUL_EXP, _AES_MUL_LOG
+        def m(a, b):
+            return exp[log[a] + log[b]] if a and b else 0
+        return ((m(14, a[0]) ^ m(11, a[1]) ^ m(13, a[2]) ^ m(9, a[3])) << 24
+                | (m(9, a[0]) ^ m(14, a[1]) ^ m(11, a[2]) ^ m(13, a[3])) << 16
+                | (m(13, a[0]) ^ m(9, a[1]) ^ m(14, a[2]) ^ m(11, a[3])) << 8
+                | (m(11, a[0]) ^ m(13, a[1]) ^ m(9, a[2]) ^ m(14, a[3])))
+
+    def encrypt_block(self, block):
+        T0, T1, T2, T3, ek = _TE0, _TE1, _TE2, _TE3, self.ek
+        b = int.from_bytes(block, "big")
+        s = [b >> 96 & 0xFFFFFFFF ^ ek[0], b >> 64 & 0xFFFFFFFF ^ ek[1],
+             b >> 32 & 0xFFFFFFFF ^ ek[2], b & 0xFFFFFFFF ^ ek[3]]
+        for rnd in range(9):
+            k = rnd * 4 + 4
+            t0 = (T0[s[0] >> 24] ^ T1[(s[1] >> 16) & 0xFF]
+                  ^ T2[(s[2] >> 8) & 0xFF] ^ T3[s[3] & 0xFF] ^ ek[k])
+            t1 = (T0[s[1] >> 24] ^ T1[(s[2] >> 16) & 0xFF]
+                  ^ T2[(s[3] >> 8) & 0xFF] ^ T3[s[0] & 0xFF] ^ ek[k + 1])
+            t2 = (T0[s[2] >> 24] ^ T1[(s[3] >> 16) & 0xFF]
+                  ^ T2[(s[0] >> 8) & 0xFF] ^ T3[s[1] & 0xFF] ^ ek[k + 2])
+            t3 = (T0[s[3] >> 24] ^ T1[(s[0] >> 16) & 0xFF]
+                  ^ T2[(s[1] >> 8) & 0xFF] ^ T3[s[2] & 0xFF] ^ ek[k + 3])
+            s = (t0, t1, t2, t3)
+        S = _AES_SBOX
+        k = 40
+        g0 = ((S[s[0] >> 24] << 24 | S[(s[1] >> 16) & 0xFF] << 16
+               | S[(s[2] >> 8) & 0xFF] << 8 | S[s[3] & 0xFF]) ^ ek[k])
+        g1 = ((S[s[1] >> 24] << 24 | S[(s[2] >> 16) & 0xFF] << 16
+               | S[(s[3] >> 8) & 0xFF] << 8 | S[s[0] & 0xFF]) ^ ek[k + 1])
+        g2 = ((S[s[2] >> 24] << 24 | S[(s[3] >> 16) & 0xFF] << 16
+               | S[(s[0] >> 8) & 0xFF] << 8 | S[s[1] & 0xFF]) ^ ek[k + 2])
+        g3 = ((S[s[3] >> 24] << 24 | S[(s[0] >> 16) & 0xFF] << 16
+               | S[(s[1] >> 8) & 0xFF] << 8 | S[s[2] & 0xFF]) ^ ek[k + 3])
+        return ((g0 << 96) | (g1 << 64) | (g2 << 32) | g3).to_bytes(16, "big")
+
+    def decrypt_block(self, block):
+        T0, T1, T2, T3, dk = _TD0, _TD1, _TD2, _TD3, self.dk
+        b = int.from_bytes(block, "big")
+        s = [b >> 96 & 0xFFFFFFFF ^ dk[0], b >> 64 & 0xFFFFFFFF ^ dk[1],
+             b >> 32 & 0xFFFFFFFF ^ dk[2], b & 0xFFFFFFFF ^ dk[3]]
+        for rnd in range(9):
+            k = rnd * 4 + 4
+            t0 = (T0[s[0] >> 24] ^ T1[(s[3] >> 16) & 0xFF]
+                  ^ T2[(s[2] >> 8) & 0xFF] ^ T3[s[1] & 0xFF] ^ dk[k])
+            t1 = (T0[s[1] >> 24] ^ T1[(s[0] >> 16) & 0xFF]
+                  ^ T2[(s[3] >> 8) & 0xFF] ^ T3[s[2] & 0xFF] ^ dk[k + 1])
+            t2 = (T0[s[2] >> 24] ^ T1[(s[1] >> 16) & 0xFF]
+                  ^ T2[(s[0] >> 8) & 0xFF] ^ T3[s[3] & 0xFF] ^ dk[k + 2])
+            t3 = (T0[s[3] >> 24] ^ T1[(s[2] >> 16) & 0xFF]
+                  ^ T2[(s[1] >> 8) & 0xFF] ^ T3[s[0] & 0xFF] ^ dk[k + 3])
+            s = (t0, t1, t2, t3)
+        S = _AES_INV_SBOX
+        k = 40
+        g0 = ((S[s[0] >> 24] << 24 | S[(s[3] >> 16) & 0xFF] << 16
+               | S[(s[2] >> 8) & 0xFF] << 8 | S[s[1] & 0xFF]) ^ dk[k])
+        g1 = ((S[s[1] >> 24] << 24 | S[(s[0] >> 16) & 0xFF] << 16
+               | S[(s[3] >> 8) & 0xFF] << 8 | S[s[2] & 0xFF]) ^ dk[k + 1])
+        g2 = ((S[s[2] >> 24] << 24 | S[(s[1] >> 16) & 0xFF] << 16
+               | S[(s[0] >> 8) & 0xFF] << 8 | S[s[3] & 0xFF]) ^ dk[k + 2])
+        g3 = ((S[s[3] >> 24] << 24 | S[(s[2] >> 16) & 0xFF] << 16
+               | S[(s[1] >> 8) & 0xFF] << 8 | S[s[0] & 0xFF]) ^ dk[k + 3])
+        return ((g0 << 96) | (g1 << 64) | (g2 << 32) | g3).to_bytes(16, "big")
+
+    def cbc_decrypt(self, data):
+        """AES-CBC decrypt, IV = 0 - kirk CMD7/CMD1 mode."""
+        if len(data) % 16 or not data:
+            raise KirkError("kirk data must be 16-byte aligned")
+        out = bytearray(len(data))
+        prev = bytes(16)
+        for i in range(0, len(data), 16):
+            blk = data[i:i + 16]
+            out[i:i + 16] = (int.from_bytes(self.decrypt_block(blk), "big")
+                             ^ int.from_bytes(prev, "big")).to_bytes(16, "big")
+            prev = blk
+        return bytes(out)
+
+    def cbc_encrypt(self, data):
+        """AES-CBC encrypt, IV = 0 - the CMD7 inverse (test files)."""
+        if len(data) % 16 or not data:
+            raise KirkError("kirk data must be 16-byte aligned")
+        out = bytearray(len(data))
+        prev = bytes(16)
+        for i in range(0, len(data), 16):
+            blk = (int.from_bytes(data[i:i + 16], "big")
+                   ^ int.from_bytes(prev, "big")).to_bytes(16, "big")
+            prev = self.encrypt_block(blk)
+            out[i:i + 16] = prev
+        return bytes(out)
+
+    def cmac(self, data):
+        """AES-CMAC (SP 800-38B / RFC 4493) - the kirk CMD1 signature check.
+        Rb (0x87) is XORed into the least significant byte, per spec."""
+        L = int.from_bytes(self.encrypt_block(bytes(16)), "big")
+        k1 = (L << 1) & ((1 << 128) - 1)
+        if L & (1 << 127):
+            k1 ^= 0x87
+        k2 = (k1 << 1) & ((1 << 128) - 1)
+        if k1 & (1 << 127):
+            k2 ^= 0x87
+        n = (len(data) + 15) // 16 or 1
+        full = len(data) and len(data) % 16 == 0
+        last = data[16 * (n - 1):]
+        if full:
+            m = int.from_bytes(last, "big") ^ k1
+        else:
+            pad = last + b"\x80" + b"\x00" * (15 - len(last))
+            m = int.from_bytes(pad, "big") ^ k2
+        x = 0
+        for i in range(n - 1):
+            x = int.from_bytes(
+                self.encrypt_block((x ^ int.from_bytes(data[16 * i:16 * i + 16],
+                                                       "big")).to_bytes(16, "big")),
+                "big")
+        return self.encrypt_block((x ^ m).to_bytes(16, "big"))
+
+
+# GF tables shared by the key schedule's InvMixColumns pass
+_AES_MUL_EXP = [0] * 512
+_AES_MUL_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _AES_MUL_EXP[_i] = _x
+    _AES_MUL_LOG[_x] = _i
+    _x = _x ^ ((_x << 1) ^ 0x11B if _x & 0x80 else (_x << 1)) & 0x1FF
+for _i in range(255, 512):
+    _AES_MUL_EXP[_i] = _AES_MUL_EXP[_i - 255]
+
+# ---- key material: parsed from open-source kirk implementations ----
+# keyvault + kirk1 key: PPSSPP ext/libkirk (Draan kirk-engine, GPLv3)
+# tag key tables: pspdecrypt PrxDecrypter.cpp (John-K fork, GPLv2+)
+_KIRK_KEYVAULT = bytes.fromhex(
+    "2c92e5902b86c106b72eea6cd4ec7248058dc80b33a5bf9d5698fae0d3715e1f"
+    "b813c35ec64441e3dc3c16f5b45e64849802c4e6ec9e9e2ffc634ce42fbb4668"
+    "99244cd258f51bcbb0619ca73830075f0225d7ba63ecb94a9d237601b3f6ac17"
+    "6099f28170560e5f747cb520c0cdc23c76368b438f77d87efe5fb6115939885c"
+    "14a115eb434a1ba4905e03b617a15c04e65803d9a71aa87f059d229daf5453d0"
+    "ba3480b428a7ca5f216412f70fbb732372ad35ac9ac3130a778cb19d88550b0c"
+    "8485c848750843bc9b9aeca79c7f6018b5b16ede23a97b0ea17cdba2dcdec46e"
+    "c871fdb3bcc5d2f2e2d7729ddf8268820abb336c96d4cdd8cb5f4be0badb9e03"
+    "32295bd5eaf7a34216c88e48ff50d37146f25e8e4d2aa540730bc46e47ee6f0a"
+    "5dc71139d01938bc027fdddcb0837d9d51dd65f071a4e5ea6aaf12194129b8f4"
+    "03763c6865c69b0ffe8fd8eea43616a07d50b85caf6769f0e54aa8098b0ebe1c"
+    "72684b32ac3b332f2a7afc9e14d56f6b201d31964ad99fbf32d5d61c491bd9fc"
+    "f8d84463d610d12a448e9690a6bb0bad5cd4057fa13060440ad9b6745f244f4e"
+    "f48ad678599c22c1d411933df845b893cae7d287a2ecc1cd94542b5e1d9488b2"
+    "de26d37a39956c2ad8c3a6af21ebb3017cb68b4da38d1dd932679ca99ffb2852"
+    "a0b556b469ab368f36dec9092ecb41b1939de19b725feee2452abc1706d14769"
+    "a4a4e621382ef1af7b177ae842ad0031c37f13e8cf84db34747bc3a0f19d3a73"
+    "2bf7838ad898e95fa5f901da61fe35bbc704621e714a66ea62e04b203db8c2e5"
+    "c933859aab00cdce4d8b8e9f3de6c00f1842561f2b5f34e3513eb78977431a65"
+    "dcb0a0065a50a14e59ac973f1758a3a3c4dbae83e29cf254a3dd374e807bf425"
+    "bfaeeb498265c57c64b8c17e19064409797cecc3b3ee0ac03bd8e6c1e0a8b1a4"
+    "7534fe0bd6d0c28d68d4e02ae7d5d155fab35326974f4edfe4c3a814c32f0f88"
+    "ec97b386b433c6bf4e539d95ebb979e4b320a204cf480629b5dd8efc98d4177b"
+    "5dfc0d4f2c39da684a3374ed4958a73ad75a5422ced9a3d62b557d8de8bec7ec"
+    "6b4aee4345ae7007cf8dcf4e4ae93cfa2b522f664c2d114cfe61318c56784ea6"
+    "3aa34e44c66faf7bfae55327efcfcc242b5c78bfc38e499d41c33c5c7b2796ce"
+    "f37eead2c0c8231da99bfa495db7081b708d4e6fd1f66f1d1e1fcb02f9b39926"
+    "0f6716e180699c51fcc7ad6e4fb846c9560a494a844c8ed982ee0b6dc57d208d"
+    "12468d7e1c42209bba5426835eb03303c43bb6d653ee67493ea95fbc0ced6f8a"
+    "2cc3cf8c2878a5a663e2af2d715e86ba833da70ced6a2012d196e6fe5c4d37c5"
+    "c743d06742ee90b8ca75503520adbcce8ae3663f8d9e82a1ede68c9ce8256daa"
+    "7fc96f0bb1485ca55dd364b77af5e4ea91b765788bcb8bd402ed553a6662d0ad"
+    "2824f9101b8d0f7b6eb263b5b55b2ebb30e2575de0a249cee8cf2b5e4d9f52c7"
+    "5ee50439623202fa85393f72bb77fd1af88174b1bde9bfdd45e2f55589cf46ab"
+    "7df49265e3fad678d6fe78adbb3dfb63747fd62dc7a1ca96e27aceffaa723ff7"
+    "1e58ebd065bbf168c5bdf746ba7be10024347daf5e4b35727a52276ba05474db"
+    "09b1c705c35f536677c0eb3677df8307ccbe615c05a20033378e5964a7dd703d"
+    "0d4750bbfcb0028130e184dea8d484130cfd679af9b4724fd78dd6e99642288b"
+    "7ad31a8b4befc2c2b39901a9fe76b987be787817c7f16f1ae0ef3bde4cc2d786"
+    "7cd8b891910a4314d0533dd84c45be1632722c8807cf357d4a2f511944ae68da"
+    "7e6bbff6f687b898eeb51b3216e46e5d08ea5a8349b59db53e0779b19a59a354"
+    "f31281bfe69f51d164082521ffbb2261affe8eb13dd17ed80a61241c959256b6"
+    "92cdb4c25bf2355a2309e819c9144235e1c65b226be1da02ba18fa21349ef96d"
+    "14ec76ce97f38a0a34506c539a5c9ab41c9bc490e3066481fa59fdb600bb2870"
+    "43a5cacc0d6c2d3f2bd989676b3f7f5700effd1808a405893c38fb2572706106"
+    "eeaf49e009879befaad6326a3213c4298d26b90f431dbb08db1ddac5b52c92ed"
+    "577c3060ae6ebeae3aab1819c571680b115a5d20d53a8dd39cc5af410f0f186f"
+    "0d4d51ab2379bf803abfb90e75fc14bf9993da3e7d2e5b15f252a4e66bb85a98"
+    "f42830a5fb0d8d760ea671c22bde669dfb5feb7fc7dcdd693701979b29035c47"
+    "02326ae7d396ce7f1c419dd65207ed099c9b1372f8c640cf1c62f5d592ddb582"
+    "03b302e85ff381b13b8daa2a90ff5e61bcd7f9d32facf847c0fb4d2f309abda6"
+    "f55596e97faf867facb33ae69c8b6f93ee297093f94e445944171f8e86e170fc"
+    "e434520cf088cfc8cd781b6ccf8c48c4c1bf66818ef953f2e1266b6f550cc9cd"
+    "560fff8f3c9649144516f1bcbfcea30c2408dc753760a29f0554b5f243857399"
+    "ddd5b56a59c55ae83b9667c75c2ae2dcaa686772e02d44d5cdbb6504bcd5bf4e"
+    "1f17f014e777a2fe4b136b56cd7ef7e9c93548cf558d7503896b2eeb618ca902"
+    "de34c541e7ca86e8bea7c31cece4360fdde5ff551b74f6f4e016d7ab22311b6a"
+    "b0e93521333fd7bab4762ccb4d8008d8381469c4c3f91b9633638e4d5f3df029"
+    "fa486ad98e6716ef6ab087f589457f2a321a091250148a3e963dea025932e18f"
+    "4b00be29bcb02864cefd43a96fd95ced577dc4ff0244e28091f4ca0a7569fda8"
+    "835336c61803e43e4eb30f6b6e799b7a5c9265fd7b596aa37a2f509d85e927f8"
+    "9a39fb89df55b2601424cea6d9650a9d8b75be91a8c75ad2d7a594a01cbb9591"
+    "95c21b8d05acf5ec5aee77812395c4d7b9a461643633fa5d9488e2d3281e01a2"
+    "b8b084fb9f4cfaf730fe7325a2ab897d5f8c179fc1b21df1f6367a9cf7d3d47c"
+)
+
+_KIRK1_KEY = bytes.fromhex(
+    "98c940975c1d10e87fe60ea3fd03a8ba"
+)
+
+# ~PSP tag -> (0x90-byte xor key, kirk7 key code, extra code).
+# Used by decrypt type 0 / 1: game EBOOT.BIN 1.xx-3.xx, gameshare, demos.
+_TAG_INFO_1 = [
+    (0x00000000, bytes.fromhex(
+        "bef3217b1d5e9c29715e9c1c4546cb96e01b9b3c3dde85eb22207f4aaa6e20c265320bd5"
+        "670577554008083cf2551d98f3f6d85fc5b08eee52814d94518627f8faba052733e52084"
+        "e94a152732aa194840aaa35965cfb32c6d4674f20556653a8ff8b021268db1c55190c164"
+        "4ec969d6f23570e809593a9d02714e6fce46a9dc1b881684a597b0bac625912472084cb3"
+        ), 0x42, 0x00),
+    (0x02000000, bytes.fromhex(
+        "32a9fdcc766fc051cfcc6d041e82e1494c023b7d6558da9d25988cccb57de9d1cbd87468"
+        "87c97134fcb3ed725d36c8813ae361e159db92fcecb10920e44ca9b16b69032fd836e287"
+        "e98c2b3b84e70503830871f939db39b037ea3b8905684de7bd385c2a13c88db07523b315"
+        "2545be4690fd0301a2870ea96aa6ab52807bbf8563cee845d316d74d2d0de3f556e43aaf"
+        ), 0x45, 0x00),
+    (0x03000000, bytes.fromhex(
+        "caf5c8a680c0676d3a4d4f926aa07c049702640858a7d44f875a68bdc201279b352ab683"
+        "3c536b720cfa22e5b4064bc2ac1c9d457b41c5a8a262ea4f42d71506098d623014ab4fc4"
+        "5e71ff697d83d8d28b0bedbeae576e1e02c4e861067a36be5e2b3f5458c03edb752085be"
+        "cc4d7e1e55ea6415b42578ecad8c53c07f2cf770d0c3e849c57ea9eda4b092f42ab05ee0"
+        ), 0x46, 0x00),
+    (0x06000000, bytes.fromhex(
+        "17869e499f90836f199d8d38cc3c2ce8ebec18c3e88579ac31643741a5bddc29c727d3d5"
+        "bde4b3d29d545f837d55fdb81cef314795dbe2a9bf55bfc51e29b9404baf70d46a094dd4"
+        "7bdfeba9e8d3d1ec47db0ed51fce0285e5a3878e8a0cd221d6b14b0cb8d72d3431321abd"
+        "08b42bf3d1dfcf6651997f36a937d0eba1baad0de2ff01273fae448823ca1a8d49950432"
+        ), 0x49, 0x00),
+    (0x07000000, bytes.fromhex(
+        "af00cb762fe61c11367eb2b7f9e88d6d6af14bd57303e9d982d999750e2bf851ad036163"
+        "35bc408e942c332fe9aa13f5e9fe2ad2873934040cb85bfc899d3412bb81a414e83aed25"
+        "4f0e507d57b7d143adfd597b34bffb4c3674d1c3db21dac1808c4da35d232b964805423e"
+        "fe9fcf095c3f88d4b59c0ed9e9f4ae00e96d88f05b8aa5624655a552b5411997ac9fb7f5"
+        ), 0x4A, 0x00),
+    (0x08000000, bytes.fromhex(
+        "ef69cb1812898e15bb0ef9de23fbb04c18ee87366e4a8d8656c7b5191d5516ee6c2dcbe7"
+        "60c647973f1495ce77f45629de4a8203f19d0c2124eb29509fe6df81009bc839918b0cb0"
+        "c2f92deffc933ae1a8a4948b9dd01d490d406a68e4c7d4cec9b7c89628dcaa1e840b17a4"
+        "dc5d5d50cfc3a65d2dfa5d0eb519796ec7295ece94dbacaadd0cf7452537a7623d56e6cc"
+        ), 0x4B, 0x00),
+    (0x09000000, bytes.fromhex(
+        "e8531b72c6313efca2a25bf872acf03caba7ee54cbbf59596b83b854131343bccff29e98"
+        "b236cef0f84cba9831c971e9c85d37a0a02fe50826d40dac01d6e457c7616ec58ab91aef"
+        "f4f8d9d108a7e95f079df03e8c1a0cfa5cea1ea9c582f4580203802cc3f6e67ebbbb6aff"
+        "d0d01021887a29d3d31200987bc859dc9257dc7fa65d3fdb87b723fcd38e692212e880b6"
+        ), 0x4C, 0x00),
+    (0x0A000000, bytes.fromhex(
+        "c483db26e7e7f44b614ef5bf3ce8b5fe2f50d04994a17676eff37e452c29fff876ee221d"
+        "aed71fc5b3e193dca7bd95a2a006b9e80e2d1c68e0466fe41a9ce49a93767708069d0e81"
+        "abdbb2d6d1e3a33c04d73de1d16015faa9b325a47fd2a1de6850f9e8105a302a171971cc"
+        "c54632f1af1dd6041d466f0db4617889eb7aaca23b0923d3b84f54a262919e27c7931e32"
+        ), 0x4D, 0x00),
+    (0x0B000000, bytes.fromhex(
+        "bf3c60a5412448d7cc6457f60b06901f453ea74e92d151e58a5db7e76e505a462210fb40"
+        "5033272c44da96808e19479977ee8d272e065d7445fa48c1af822583da86db5fcec415cb"
+        "2fc62425b1c32e6c9ee39b36c41febf71ace511ef43605d7d8394dc313fb1874e14dc8e3"
+        "3cf018b14e8d01a20d77d8e690f320574163f9178fa6a46028dd2713644c9405124c2c0c"
+        ), 0x4E, 0x00),
+    (0x0C000000, bytes.fromhex(
+        "2f10bf1a71d096d5b252c56f1f53f2d4d9cd25f003af9aafcf57cfe0c49454255e670370"
+        "84c87b90e44e2d000d7a680b4fa43a9e81da8ff58cac26ec9db4c93a37c071344d83f3b0"
+        "1144dc1031ea32a26bfae5e2034b5945871c3ae4d1d9da310370cd08df2f9cfa251d895a"
+        "34195c9be566f322324a085fd51655699fbe452205d76d4fa1b8b8c400a613bc3bfcb777"
+        ), 0x4F, 0x00),
+    (0x0E000000, bytes.fromhex(
+        "a00cff959724d07e1f076331c0fb266e879cccf9d23e9da647c604f07fa356018b333d9f"
+        "301ce4754b14bee65b35f635132e6681b59566db1609bdcb9a90a4ab55f51f9255e60489"
+        "c30ee6647c993785d35e78ff1cd1770f2de8e1479061347ae6c46fd5e40eabe91ea62e2f"
+        "377c3874db975373dbb64c593b7524538c76880d412b2ce3baee941e73cf5d17b6f0141a"
+        ), 0x51, 0x00),
+    (0x0F000000, bytes.fromhex(
+        "bcfe81a3c9d5b9998d0a566c959f3030cc4626795e4eb682ad51391ac42e180ab43161c4"
+        "8a0cc577c6165f322e94d102c48aa30ac60a942a2647036733b12de50721efd2901ec885"
+        "ba64d1c81dce8dc375a28b940346b80d373647e2dafc74cd663d8e5822e8286d8b541e89"
+        "6df53cf566dbbd0baa86b2c44bbceb2bf41f26fc05e7b8925269eedce542045e217feb8b"
+        ), 0x52, 0x00),
+    (0x862648D1, bytes.fromhex(
+        "98d6bf1124b3f9d7274952dd865b21166dc34a5017b2435847daa0e5e7a173bb35db1529"
+        "3afd5c3705a970bbcaef2b279107962ebb9907eac8e65ab873f7cac941e60e259e4ae706"
+        "5d894452a555674653af849a744102e11e03baeeceb980ed725f31bc7f062158583031e8"
+        "06e7d0d23e93d8e6b47fd1d7c49650503b0ba5fd3dae35468a9c48eb2d762d4231328b5a"
+        ), 0x52, 0x52),
+    (0x4467415D, bytes.fromhex(
+        "05e080ef9f68543acd9cc943be27771b3800b85c62fe2edd2cf969f3c5940f1619005629"
+        "c5103cbf6655cef226c6a2ce6f8101b61e48e764bdde340cb09cf298d704c53ff039fbc8"
+        "d8b32102a236f96300483a9ae332cc6efd0c128e231636b089e6e1aeeb0255741cc6a6e4"
+        "b43ef2741358fad7eb1619b057843212d297bcd2d8256464a5808332b18ada43c92a124b"
+        ), 0x59, 0x59),
+    (0x207BBF2F, bytes.fromhex(
+        "0008b533cd5f2ff31f88143c952a8a6ed5effe29e3ea941343d46bbd83c02108d379b3fa"
+        "65e113e6d354a7f552298b10151e4b0abadeea61df6575550153463bc3ec54ae09334261"
+        "19ffc970ece50a5b26f19d985f7a989d0e75bc5527ba6ec6e888e92dda0066f7cbdc8203"
+        "f2f569556212438ed3e38f2887216f659c2ed137b49e532f8e9992a4f75839ed2365e939"
+        ), 0x5A, 0x5A),
+    (0x3ACE4DCE, bytes.fromhex(
+        "697087671756bd3adcb13ac27d5057ab407f6a06b9f9de24e459f706b124f5dc5e3e7913"
+        "2d025903a2e1e7aafab2b9764003169aba2f8287bb8fe219028a339e9a7e00d8f17a31ea"
+        "de7106637cca670baf92518626353cea8e8c442b5492598bcbe90246da6ce14dbbd564e1"
+        "8ed8ec07f8e5ff99c1008876ed91b05334740484bcdb26b4bb48f9365821144692b49b74"
+        ), 0x5B, 0x5B),
+    (0xC0CB167C, bytes.fromhex(
+        "fa368eda4774d95d7498c176af7ee597bd09ab1cc6ba35988192d303cf05b20334e78228"
+        "63f614e775276eb9c7af8abd29ecd31d6ca1a4ec87ec695f921e988521aefc7c16dde9ba"
+        "0478a9e6fc02ee2e3d8adf61640531dd49e197963b3f45c256841df9c86bda39f5fee5b3"
+        "a393c589bc8a5cfb12720b6ccbd30de1a8b2d0984718d65f5723dcf06a160177683b5c0f"
+        ), 0x5D, 0x5D),
+    (0x207BBF2F, bytes.fromhex(
+        "0008b533cd5f2ff31f88143c952a8a6ed5effe29e3ea941343d46bbd83c02108d379b3fa"
+        "65e113e6d354a7f552298b10151e4b0abadeea61df6575550153463bc3ec54ae09334261"
+        "19ffc970ece50a5b26f19d985f7a989d0e75bc5527ba6ec6e888e92dda0066f7cbdc8203"
+        "f2f569556212438ed3e38f2887216f659c2ed137b49e532f8e9992a4f75839ed2365e939"
+        ), 0x5A, 0x5A),
+    (0xBB67C59F, bytes.fromhex(
+        "c757a7943398d39f718350f8290b8b32dab9bc2cc6b91829ba504c94d0e7dcf166390c64"
+        "083d0bc9ba17adf44bf8a06c677c76f75aa5d3a46a5c084a7170b26bfb388bfab831db3f"
+        "f296718b4aed9bdb845b6251b481144c08f584f67047b430748eaa93bc79c5908dc86e24"
+        "0212052e2e8474c797d985a1dd3a2b7a6d5b83fe4d188f50134f4cebd393190ed2df96ba"
+        ), 0x5E, 0x5E),
+    (0x7F24BDCD, bytes.fromhex(
+        "b482522aa5dd06871cec884c8e7004d5d24d6372602f2eddb5fdd5e37d6350e0ac695c29"
+        "7df5617bb0124459ce25d913dde86b2ae69495bc398a4a1f09596bc5f7b2cf529f08ee03"
+        "217aa55c0f0964dbf3569a5e3366c5131d8dc4d97259a0cdb2139ed0dfd3ed7dbb874336"
+        "887420cb3f4bc1be110d9c7c40ed169919959065b3b15bc584e097e98b4383b455d2a2b8"
+        ), 0x60, 0x60),
+]
+
+# ~PSP tag -> (16-byte seed key, kirk7 key code, prx type).
+# Used by decrypt type 2: game EBOOT.BIN 2.71+/5.xx/6.xx, kernel modules.
+_TAG_INFO_2 = [
+    (0x4C9494F0, bytes.fromhex(
+        "76f26c0aca3aba4eac76d240f5c3bff9"
+        ), 0x43),
+    (0x4C9495F0, bytes.fromhex(
+        "7a3e5575b96afc4f3ee3dfb36ce82a82"
+        ), 0x43),
+    (0x4C9490F0, bytes.fromhex(
+        "fa790936e619e8a4a94137188102e9b3"
+        ), 0x43),
+    (0x4C9491F0, bytes.fromhex(
+        "85931fed2c4da453599c3f16f350de46"
+        ), 0x43),
+    (0x4C9493F0, bytes.fromhex(
+        "c8a07098aee62b80d791e6ca4ca9784e"
+        ), 0x43),
+    (0x4C9497F0, bytes.fromhex(
+        "bff834028447bd871c52032379bb5981"
+        ), 0x43),
+    (0x4C9492F0, bytes.fromhex(
+        "d283cc63bb1015e77bc06dee349e4afa"
+        ), 0x43),
+    (0x4C9496F0, bytes.fromhex(
+        "ebd91e053caeab62e3b71f37e5cd68c3"
+        ), 0x43),
+    (0x4C949AF0, bytes.fromhex(
+        "4858aa38789a6c0d42eac81923344df0"
+        ), 0x43),
+    (0x4C949BF0, bytes.fromhex(
+        "20005b6748770260cf0cab7eae0c55a1"
+        ), 0x43),
+    (0x4C949CF0, bytes.fromhex(
+        "3f6709a14771d69e277c7b32670e658a"
+        ), 0x43),
+    (0x4C949DF0, bytes.fromhex(
+        "9b929991a2e8aa4a8710a09abf88c0ac"
+        ), 0x43),
+    (0x4C949EF0, bytes.fromhex(
+        "902266e959119b9967394981ab9808a6"
+        ), 0x43),
+    (0x4C949FF0, bytes.fromhex(
+        "a0a5550afab2166205dc4b8edad5a5ca"
+        ), 0x43),
+    (0x4C94A0F0, bytes.fromhex(
+        "7896ae9ce7892df5349c2936d1f9e83c"
+        ), 0x43),
+    (0x4C94A1F0, bytes.fromhex(
+        "714453b6e6753ff08d5eb4b2ea06236a"
+        ), 0x43),
+    (0x457B90F0, bytes.fromhex(
+        "ba7661478b55a8728915796dd72f780e"
+        ), 0x5B),
+    (0x457B91F0, bytes.fromhex(
+        "c59c779c4101e48579c87163a57d4ffb"
+        ), 0x5B),
+    (0x457B92F0, bytes.fromhex(
+        "928ca412d65c55315b94239b62b3db47"
+        ), 0x5B),
+    (0x457B93F0, bytes.fromhex(
+        "88af18e9c3aa6b56f7c5a8bf1a84e9f3"
+        ), 0x5B),
+    (0x457B9AF0, bytes.fromhex(
+        "0857c24915d62cdb62be866c7519dc4d"
+        ), 0x5B),
+    (0x380290F0, bytes.fromhex(
+        "f94a6b96793fee0a04c88d7e5f383acf"
+        ), 0x5A),
+    (0x380291F0, bytes.fromhex(
+        "86a07d4db36ba2fdf41585702d6a0d3a"
+        ), 0x5A),
+    (0x380292F0, bytes.fromhex(
+        "d1b0aec324361349d649d788eaa49986"
+        ), 0x5A),
+    (0x380293F0, bytes.fromhex(
+        "cb93123831c02d2e7a185cac9293ab32"
+        ), 0x5A),
+    (0x4C948CF0, bytes.fromhex(
+        "017bf0e9be9add5437ea0ec4d64d8e9e"
+        ), 0x43),
+    (0x4C948DF0, bytes.fromhex(
+        "9843ff8568b2db3bd422d04fab5f0a31"
+        ), 0x43),
+    (0x4C948BF0, bytes.fromhex(
+        "91f2029e633230a91dda0ba8b741a3cc"
+        ), 0x43),
+    (0x4C948AF0, bytes.fromhex(
+        "07e308647f60a3366a762144c9d70683"
+        ), 0x43),
+    (0x4C9487F0, bytes.fromhex(
+        "81d1128935c8ea8be0022d2d6a1867b8"
+        ), 0x43),
+    (0x457B83F0, bytes.fromhex(
+        "771c065f53ec3ffc22ce5a27ff78a848"
+        ), 0x5B),
+    (0x4C9486F0, bytes.fromhex(
+        "8ddbdc5cf2702b40b23d0009617c1060"
+        ), 0x43),
+    (0x457B82F0, bytes.fromhex(
+        "873721cc65aeaa5f40f66f2a86c7a1c8"
+        ), 0x5B),
+    (0x457B81F0, bytes.fromhex(
+        "aaa1b57c935a95bdef6916fc2b9231dd"
+        ), 0x5B),
+    (0x4C9485F0, bytes.fromhex(
+        "238d3dae4150a0faf32f32cec727cd50"
+        ), 0x43),
+    (0x457B80F0, bytes.fromhex(
+        "d43518022968fba06aa9a5ed78fd2e9d"
+        ), 0x5B),
+    (0x4C9484F0, bytes.fromhex(
+        "36b0dcfc592a951d802d803fcd30a01b"
+        ), 0x43),
+    (0x4C9480F0, bytes.fromhex(
+        "943a70734424bb764afdeb982ed0bf20"
+        ), 0x43),
+    (0x457B28F0, bytes.fromhex(
+        "b1b37f76c3fb88e6f860d3353ca34ef3"
+        ), 0x5B),
+    (0x457B0CF0, bytes.fromhex(
+        "ac34bab1978dae6fbae8b1d6dfdff1a2"
+        ), 0x5B),
+    (0x380228F0, bytes.fromhex(
+        "f28f75a73191ce9e75bd2726b4b40c32"
+        ), 0x5A),
+    (0x4C942AF0, bytes.fromhex(
+        "418a354f693adf04fd3946a25c2df221"
+        ), 0x43),
+    (0x4C9428F0, bytes.fromhex(
+        "f1bc1707aeb7c830d8349d406a8edf4e"
+        ), 0x43),
+    (0x4C941DF0, bytes.fromhex(
+        "1d13e95004733dd2e1dab9c1e67b25a7"
+        ), 0x43),
+    (0x4C941CF0, bytes.fromhex(
+        "d6bdce1e12af9ae66930deda88b8fffb"
+        ), 0x43),
+    (0x4C9422F0, bytes.fromhex(
+        "e145932c53e2ab066fb68f0b6691e71e"
+        ), 0x43),
+    (0x4C941EF0, bytes.fromhex(
+        "e35239973b84411cc323f1b8a9094bf0"
+        ), 0x43),
+    (0x4C9429F0, bytes.fromhex(
+        "6d72a4ba7fbfd1f1a9f3bb071bc0b366"
+        ), 0x43),
+    (0xA6E328F0, bytes.fromhex(
+        "e2038a8c33814b56524e1de5a42404ff"
+        ), 0x5F),
+    (0x4C9421F0, bytes.fromhex(
+        "6989c5c753448373f5c194db6185a406"
+        ), 0x43),
+    (0x4C941BF0, bytes.fromhex(
+        "ab1a7443f74fe5ff04a5fc3becd4f8f0"
+        ), 0x43),
+    (0x4C941AF0, bytes.fromhex(
+        "9ffd4c2820b13e76364aab1c54bc3bdc"
+        ), 0x43),
+    (0x457B0BF0, bytes.fromhex(
+        "7b9472274ccc543baedf4637ac014d87"
+        ), 0x5B),
+    (0x4C9420F0, bytes.fromhex(
+        "ea045f3e326b30ccafd0d08241fbeb68"
+        ), 0x43),
+    (0x4C9419F0, bytes.fromhex(
+        "582a4c69197b833dd26161fe14eeaa11"
+        ), 0x43),
+    (0x4C9418F0, bytes.fromhex(
+        "2e8e97a28542707318daa08af862a2b0"
+        ), 0x43),
+    (0x457B1EF0, bytes.fromhex(
+        "a35d51e656c801cae377bfcdff24da4d"
+        ), 0x5B),
+    (0x4C941FF0, bytes.fromhex(
+        "2c8eaf1dff79731aad96ab09ea35598b"
+        ), 0x43),
+    (0x4C9417F0, bytes.fromhex(
+        "bae2a31207ff041b64a51185f72f995b"
+        ), 0x43),
+    (0x4C9416F0, bytes.fromhex(
+        "eb1b530b624932581f830af4993d75d0"
+        ), 0x43),
+    (0x4C9414F0, bytes.fromhex(
+        "45ef5c5ded81998412948fabe8056d7d"
+        ), 0x43),
+    (0x4C9415F0, bytes.fromhex(
+        "701b082522a14d3b6921f9710aa841a9"
+        ), 0x43),
+    (0x4C9412F0, bytes.fromhex(
+        "26380aaca5d874d132b72abf799e6ddb"
+        ), 0x43),
+    (0x4C9413F0, bytes.fromhex(
+        "53e7abb9c64a4b779217b5740adaa9ea"
+        ), 0x43),
+    (0x457B10F0, bytes.fromhex(
+        "7110f0a41614d59312ff7496df1fda89"
+        ), 0x5B),
+    (0x4C940DF0, bytes.fromhex(
+        "3c2b51d42d8547da2dca18dffe5409ed"
+        ), 0x43),
+    (0x4C9410F0, bytes.fromhex(
+        "311f98d57b58954532ab3ae389324b34"
+        ), 0x43),
+    (0x4C940BF0, bytes.fromhex(
+        "3b9b1a56218014ed8e8b0842fa2cdc3a"
+        ), 0x43),
+    (0x457B0AF0, bytes.fromhex(
+        "e8be2f06b1052ab9181803e3eb647d26"
+        ), 0x5B),
+    (0x38020AF0, bytes.fromhex(
+        "ab8225d7436f6cc195c5f7f063733fe7"
+        ), 0x5A),
+    (0x4C940AF0, bytes.fromhex(
+        "a8b14777dc496a6f384c4d96bd49ec9b"
+        ), 0x43),
+    (0x4C940CF0, bytes.fromhex(
+        "ec3bd2c0fac1eeb99abcffa389f2601f"
+        ), 0x43),
+    (0xCFEF09F0, bytes.fromhex(
+        "a241e839665bfabb1b2d6e0e33e5d73f"
+        ), 0x62),
+    (0x457B08F0, bytes.fromhex(
+        "a4608fababdea5655d433ad15ec3ffea"
+        ), 0x5B),
+    (0x380208F0, bytes.fromhex(
+        "e75c857a59b4e31dd09ecec2d6d4bd2b"
+        ), 0x5A),
+    (0xCFEF08F0, bytes.fromhex(
+        "2e00f6f752cf955aa126b4849b58762f"
+        ), 0x62),
+    (0xCFEF07F0, bytes.fromhex(
+        "7ba1e25a91b9d31377654ab7c28a10af"
+        ), 0x62),
+    (0xCFEF06F0, bytes.fromhex(
+        "9f671a7a22f3590baa6da4c68bd00377"
+        ), 0x62),
+    (0x457B06F0, bytes.fromhex(
+        "15076326dbe2693456082a934e4b8ab2"
+        ), 0x5B),
+    (0x380206F0, bytes.fromhex(
+        "563b69f729882f4cdbd5de80c65cc873"
+        ), 0x5A),
+    (0xCFEF05F0, bytes.fromhex(
+        "cafbbfc750eab4408e445c6353ce80b1"
+        ), 0x62),
+    (0x457B05F0, bytes.fromhex(
+        "409bc69ba9fb847f7221d23696550974"
+        ), 0x5B),
+    (0x380205F0, bytes.fromhex(
+        "03a7cc4a5b91c207fffc26251e424bb5"
+        ), 0x5A),
+    (0x16D59E03, bytes.fromhex(
+        "c32489d38087b24e4cd749e49d1d34d1"
+        ), 0x62),
+    (0x76202403, bytes.fromhex(
+        "f3ac6e7c040a23e70d33d82473392b4a"
+        ), 0x5B),
+    (0x0F037303, bytes.fromhex(
+        "72b439ff349bae8230344a1da2d8b43c"
+        ), 0x5A),
+    (0x4C940FF0, bytes.fromhex(
+        "8002c0bf000ac0bf4003c0bf40000000"
+        ), 0x43),
+    (0x4467415D, bytes.fromhex(
+        "660fcb3b3075e3100a9565c73c938722"
+        ), 0x59),
+    (0x00000000, bytes.fromhex(
+        "6a1971f318ded3a26d3bdec7be98e24c"
+        ), 0x42),
+    (0x01000000, bytes.fromhex(
+        "50cc03ac3f531afa0aa4342386617f97"
+        ), 0x43),
+    (0x2E5E10F0, bytes.fromhex(
+        "9d5c5baf8cd8697e519f7096e6d5c4e8"
+        ), 0x48),
+    (0x2E5E12F0, bytes.fromhex(
+        "8a7bc9d6525888ea518360ca1679e207"
+        ), 0x48),
+    (0x2E5E13F0, bytes.fromhex(
+        "ffa468c331cab74cf123ff01653d2636"
+        ), 0x48),
+    (0x2FD30BF0, bytes.fromhex(
+        "d85879f9a422af8690acda45ce60403f"
+        ), 0x47),
+    (0xD91605F0, bytes.fromhex(
+        "b88c458bb6e76eb85159a6537c5e8631"
+        ), 0x5D),
+    (0xD91606F0, bytes.fromhex(
+        "ed10e036c4fe83f375705ef6a44005f7"
+        ), 0x5D),
+    (0xD91608F0, bytes.fromhex(
+        "5c770cbbb4c24fa27e3b4eb4b4c870af"
+        ), 0x5D),
+    (0xD91609F0, bytes.fromhex(
+        "d036127580562043c430943e1c75d1bf"
+        ), 0x5D),
+    (0xD9160AF0, bytes.fromhex(
+        "10a9ac16ae19c07e3b607786016ff263"
+        ), 0x5D),
+    (0xD9160BF0, bytes.fromhex(
+        "8383f13753d0befc8da73252460ac2c2"
+        ), 0x5D),
+    (0xD91611F0, bytes.fromhex(
+        "61b0c0587157d9fa74670e5c7e6e95b9"
+        ), 0x5D),
+    (0xD91612F0, bytes.fromhex(
+        "9e20e1cdd788dec0319b10afc5b87323"
+        ), 0x5D),
+    (0xD91613F0, bytes.fromhex(
+        "ebff40d8b41ae166913b8f64b6fcb712"
+        ), 0x5D),
+    (0xD91614F0, bytes.fromhex(
+        "fdf7b73c9fd1339511b8b5bb54237385"
+        ), 0x5D),
+    (0xD91615F0, bytes.fromhex(
+        "c803e34450f1e72a6a0dc361b68e5f51"
+        ), 0x5D),
+    (0xD91616F0, bytes.fromhex(
+        "5303b86a101998491caf30e4251b6b28"
+        ), 0x5D),
+    (0xD91617F0, bytes.fromhex(
+        "02fa487375afae0a67892b954b0987a3"
+        ), 0x5D),
+    (0xD91618F0, bytes.fromhex(
+        "96967cc3f712da621bf69a9a4444bc48"
+        ), 0x5D),
+    (0xD91619F0, bytes.fromhex(
+        "e032a7086b2b292cd14d5beea8c8b4e9"
+        ), 0x5D),
+    (0xD9161AF0, bytes.fromhex(
+        "27e5a74952e194673566910ce89a2524"
+        ), 0x5D),
+    (0xD91620F0, bytes.fromhex(
+        "521cb45f403b9addacfcea92fdddf590"
+        ), 0x5D),
+    (0xD91621F0, bytes.fromhex(
+        "d1912ea621142962f6edaecbdda3bafe"
+        ), 0x5D),
+    (0xD91622F0, bytes.fromhex(
+        "595d784d21b201176c9ab51bdab7f9e6"
+        ), 0x5D),
+    (0xD91623F0, bytes.fromhex(
+        "aa45eb4f62fbd10d71d562d2f5bfa52f"
+        ), 0x5D),
+    (0xD91624F0, bytes.fromhex(
+        "61b726af8bf14158836ac49212cbb1e9"
+        ), 0x5D),
+    (0xD91628F0, bytes.fromhex(
+        "49a4fc66dce76221db18a750d6a8c1b6"
+        ), 0x5D),
+    (0xD82310F0, bytes.fromhex(
+        "9d09fd20f38f10690db26f00ccc5512e"
+        ), 0x51),
+    (0xD8231EF0, bytes.fromhex(
+        "4f445c62b353c430fc3aa45becfe51ea"
+        ), 0x51),
+    (0xD82328F0, bytes.fromhex(
+        "5daa72f226604d1ce72dc8a32f79c554"
+        ), 0x51),
+    (0x279D08F0, bytes.fromhex(
+        "c7277285aba7f7f04cc186cce37f17ca"
+        ), 0x61),
+    (0x279D06F0, bytes.fromhex(
+        "76409e08db9b3ba1478a968ef3f76292"
+        ), 0x61),
+    (0x279D05F0, bytes.fromhex(
+        "23dc3bb5a982d6ea63a36e2b2be9e154"
+        ), 0x61),
+    (0xD66DF703, bytes.fromhex(
+        "224357682f41ce654ca37cc6c4acf360"
+        ), 0x61),
+    (0x279D10F0, bytes.fromhex(
+        "12570d8a166d8706037dc88b62a332a9"
+        ), 0x61),
+    (0x3C2A08F0, bytes.fromhex(
+        "1e2e3849dad41608272ef3bc37758093"
+        ), 0x67),
+    (0xADF305F0, bytes.fromhex(
+        "1299705e24076cd02d06fe7eb30c1126"
+        ), 0x60),
+    (0xADF306F0, bytes.fromhex(
+        "4705d5e3561e819b092f06db6b1292e0"
+        ), 0x60),
+    (0xADF308F0, bytes.fromhex(
+        "f662396e26224dca026416997b9ae7b8"
+        ), 0x60),
+    (0x8004FD03, bytes.fromhex(
+        "f4aef4e186ddd29c7cc542a695a08388"
+        ), 0x5D),
+    (0x0A35EA03, bytes.fromhex(
+        "f948380c9688a7744f65a054c276d9b8"
+        ), 0x5E),
+    (0x7B0505F0, bytes.fromhex(
+        "2d86773a56a44fdd3c167193aa8e1143"
+        ), 0x5E),
+    (0x7B0506F0, bytes.fromhex(
+        "781ad28724bda296183f893672909285"
+        ), 0x5E),
+    (0x7B0508F0, bytes.fromhex(
+        "c97d3e0a54816ec7137499746218e7dd"
+        ), 0x5E),
+    (0x380210F0, bytes.fromhex(
+        "322cfa75e47e93eb9f22808557089848"
+        ), 0x5A),
+    (0x380280F0, bytes.fromhex(
+        "970912d3db02bdd8e77451fef0ea6c5c"
+        ), 0x5A),
+    (0x380283F0, bytes.fromhex(
+        "34200c8ea1867984af13ae34776fea89"
+        ), 0x5A),
+    (0x407810F0, bytes.fromhex(
+        "afadcaf1955991ec1b27d04e8af33de7"
+        ), 0x6A),
+    (0xE92410F0, bytes.fromhex(
+        "36ef824e74fb175b141405f3b38a7618"
+        ), 0x40),
+    (0x692810F0, bytes.fromhex(
+        "21525d76f6810f152f4a408963a01055"
+        ), 0x40),
+]
+
+_KIRK = None  # lazily built singleton (table build is cheap but per-import)
+
+
+def _kirk():
+    global _KIRK
+    if _KIRK is None:
+        _KIRK = Kirk()
+    return _KIRK
+
+
+class KirkError(Exception):
+    """A kirk command refused its input (bad mode / hash / alignment)."""
+
+
+class Kirk:
+    """Decrypt-side kirk commands, ported from kirk_engine.c (Draan /
+    PPSSPP ext/libkirk). Only what module decryption needs: CMD1 (the
+    signed+encrypted 'super' payload) and CMD7 (plain AES-CBC)."""
+
+    def __init__(self):
+        self._k1 = Aes128(_KIRK1_KEY)
+        self._vault = {}
+        for i in range(0x80):
+            self._vault[i] = Aes128(_KIRK_KEYVAULT[i * 16:(i + 1) * 16])
+
+    def _vault_key(self, seed):
+        aes = self._vault.get(seed)
+        if aes is None or not 0 <= seed < 0x80:
+            raise KirkError("kirk keyseed 0x%X out of range" % seed)
+        return aes
+
+    def kirk7(self, data, keyseed):
+        """CMD7: AES-CBC decrypt (IV 0) with the vault key for `keyseed`."""
+        return self._vault_key(keyseed).cbc_decrypt(data)
+
+    def cmd1(self, buf):
+        """CMD1: decrypt a signed payload.
+
+        buf layout (KIRK_CMD1_HEADER): 0x00 AES key + 0x10 CMAC key (both
+        encrypted with the kirk1 key), 0x20 header CMAC, 0x30 data CMAC,
+        0x60 mode(=1), 0x64 ecdsa flag, 0x70 data_size, 0x74 data_offset,
+        payload at 0x90 + data_offset. Returns the decrypted bytes."""
+        if len(buf) < 0x90:
+            raise KirkError("kirk CMD1 buffer too small")
+        mode = int.from_bytes(buf[0x60:0x64], "little")
+        ecdsa = buf[0x64]
+        data_size = int.from_bytes(buf[0x70:0x74], "little")
+        data_offset = int.from_bytes(buf[0x74:0x78], "little")
+        if mode != 1:
+            raise KirkError("kirk CMD1 mode %d != 1" % mode)
+        if data_size == 0:
+            raise KirkError("kirk CMD1 empty payload")
+        keys = self._k1.cbc_decrypt(buf[:0x20])
+        aes = Aes128(keys[:16])
+        chk = (data_size + 15) & ~15
+        start = 0x90 + data_offset
+        if start + chk > len(buf):
+            raise KirkError("kirk CMD1 payload runs past buffer")
+        if not ecdsa & 1:
+            # CMAC-signed payload: verify both hashes (firmware / type 2
+            # EBOOT.BIN modules). This is a real integrity check.
+            cmac_key = Aes128(keys[16:32])
+            end = 0x60 + 0x30 + data_offset + chk
+            if end > len(buf):
+                raise KirkError("kirk CMD1 payload runs past buffer")
+            if cmac_key.cmac(buf[0x60:0x90]) != buf[0x20:0x30]:
+                raise KirkError("kirk CMD1 header CMAC mismatch")
+            if cmac_key.cmac(buf[0x60:end]) != buf[0x30:0x40]:
+                raise KirkError("kirk CMD1 data CMAC mismatch")
+        # else: ECDSA-signed payload (game EBOOTs on 1.5x-3.xx firmware).
+        # Verifying those needs the Kirk1 ECDSA public key + curve math;
+        # this decrypt-only port skips the authenticity check and goes
+        # straight to the payload, like the original prxdecrypter did.
+        # The hardware decrypts chk-aligned blocks and callers take the
+        # first data_size bytes (gzip payloads are not 16-aligned).
+        dec = aes.cbc_decrypt(buf[start:start + chk])
+        return dec[:data_size]
+
+
+def parse_psp_header(data):
+    """Parse a ~PSP module header (see PrxDecrypter.h PSP_Header)."""
+    if data[:4] != PSP_MAGIC or len(data) < PSP_HEADER_SIZE:
+        raise IsoError("not a ~PSP module (bad magic or truncated header)")
+    modname = data[0x0A:0x26].split(b"\0")[0].decode("latin-1")
+    return {
+        "attribute": int.from_bytes(data[0x04:0x06], "little"),
+        "comp_attribute": int.from_bytes(data[0x06:0x08], "little"),
+        "module_ver": (data[0x09] << 8) | data[0x08],
+        "modname": modname,
+        "elf_size": int.from_bytes(data[0x28:0x2C], "little"),
+        "psp_size": int.from_bytes(data[0x2C:0x30], "little"),
+        "entry": int.from_bytes(data[0x30:0x34], "little"),
+        "bss_size": int.from_bytes(data[0x38:0x3C], "little", signed=True),
+        "devkitversion": int.from_bytes(data[0x78:0x7C], "little"),
+        "comp_size": int.from_bytes(data[0xB0:0xB4], "little", signed=True),
+        "tag": int.from_bytes(data[0xD0:0xD4], "little"),
+    }
+
+
+def _decrypt_type0(d):
+    """pspDecryptType0: game EBOOTs / modules with a table-1 tag."""
+    if len(d) < 0x150:
+        return None
+    for tag, key, code, _extra in _TAG_INFO_1:
+        if tag != int.from_bytes(d[0xD0:0xD4], "little"):
+            continue
+        if hashlib.sha1(key[:0x14] + d[0xE8:0x110] + d[0x110:0x150]
+                        + d[0x80:0xD0] + d[:0x80]).digest() != d[0xD4:0xE8]:
+            return None
+        header = bytearray(d[0x110:0x150] + d[0x80:0xD0])  # 0x90 kirk block
+        tmp = _kirk().kirk7(bytes(h ^ key[i + 0x14]
+                                  for i, h in enumerate(header[:0x70])), code)
+        for i in range(0x70):
+            header[i] = tmp[i] ^ key[i + 0x20]
+        out = bytearray(d)
+        out[0x20:0xB0] = header
+        out[0xB0:0x130] = d[:0x80]  # prxHeader behind the kirk header
+        try:
+            return _kirk().cmd1(bytes(out[0x20:])), None
+        except KirkError:
+            return None
+    return None
+
+
+def _decrypt_type1(d):
+    """pspDecryptType1: table-1 tags whose header arrives kirk7-scrambled.
+
+    PRXType1 re-layouts the file header (tag/sha1/unused | kirk block |
+    prx header), kirk7-decrypts struct[0x10:0xB0], SHA1-checks, then runs
+    the same CMD1 assembly as type 0."""
+    if len(d) < 0x150:
+        return None
+    tag = int.from_bytes(d[0xD0:0xD4], "little")
+    pti = next(((key, code) for t, key, code, _e in _TAG_INFO_1 if t == tag),
+               None)
+    if pti is None:
+        return None
+    key, code = pti
+    st = bytearray(0x150)
+    st[0x00:0x04] = d[0xD0:0xD4]                     # tag
+    st[0x04:0x18] = d[0xD4:0xE8]                     # sha1
+    st[0x18:0x40] = d[0xE8:0x110]                    # unused
+    st[0x40:0xD0] = d[0x110:0x150] + d[0x80:0xD0]    # kirk block
+    st[0xD0:0x150] = d[:0x80]                        # prx header
+    st[0x10:0xB0] = _kirk().kirk7(bytes(st[0x10:0xB0]), code)
+    if hashlib.sha1(key[:0x14] + bytes(st[0x18:0x150])).digest() \
+            != bytes(st[0x04:0x18]):
+        return None
+    header = bytearray(st[0x40:0xD0])
+    tmp = _kirk().kirk7(bytes(h ^ key[i + 0x14]
+                              for i, h in enumerate(header[:0x70])), code)
+    for i in range(0x70):
+        header[i] = tmp[i] ^ key[i + 0x20]
+    out = bytearray(d)
+    out[0x20:0xB0] = header
+    out[0xB0:0x130] = st[0xD0:0x150]
+    try:
+        return _kirk().cmd1(bytes(out[0x20:])), None
+    except KirkError:
+        return None
+
+
+def _decrypt_type2(d):
+    """pspDecryptType2: 2.71+ / 5.xx / 6.xx EBOOT.BIN and kernel modules."""
+    if len(d) < 0x150:
+        return None
+    tag = int.from_bytes(d[0xD0:0xD4], "little")
+    pti = None
+    for t, key, code in _TAG_INFO_2:
+        if t == tag:
+            pti = (key, code)
+            break
+    if pti is None:
+        return None
+    key, code = pti
+    # expandSeed: the 16-byte seed copied into nine 0x10-byte blocks with
+    # each block's first byte replaced by its block number, then kirk7 -
+    # result is the xor buffer used to unwrap the encrypted kirk header
+    xb = bytearray()
+    for blk in range(9):
+        xb += bytes([blk]) + key[1:]
+    xb = _kirk().kirk7(bytes(xb), code)
+    # PRXType2 struct (re-layout of the header)
+    st = bytearray(0x150)
+    st[0:4] = d[0xD0:0xD4]                       # tag
+    st[0x5C:0x6C] = d[0x140:0x150]               # id
+    st[0x6C:0x80] = d[0x12C:0x140]               # sha1
+    st[0x80:0xC0] = d[0x80:0xB0] + d[0xC0:0xD0]  # kirk header (split)
+    st[0xC0:0xD0] = d[0xB0:0xC0]                 # kirk metadata (comp_size...)
+    st[0xD0:0x150] = d[:0x80]                    # prx header
+    st[0x5C:0xBC] = _kirk().kirk7(bytes(st[0x5C:0xBC]), code)
+    if hashlib.sha1(bytes(st[0:4]) + xb[:0x10] + bytes(st[4:0x5C])
+                    + bytes(st[0x5C:0x6C]) + bytes(st[0x80:0xC0])
+                    + bytes(st[0xC0:0xD0]) + bytes(st[0xD0:0x150])).digest() \
+            != bytes(st[0x6C:0x80]):
+        return None
+    # assemble the CMD1 buffer at header offset 0x20
+    hdr = bytearray(0x90)
+    hdr[0x70:0x80] = st[0xC0:0xD0]               # data_size / data_offset
+    hb = bytes(st[0x80:0xC0])
+    hdr[0:0x40] = bytes(h ^ xb[0x10 + i] for i, h in enumerate(hb))
+    hdr[0:0x40] = _kirk().kirk7(bytes(hdr[0:0x40]), code)
+    hdr[0:0x40] = bytes(h ^ xb[0x50 + i] for i, h in enumerate(hdr[:0x40]))
+    hdr[0x60:0x64] = b"\x01\x00\x00\x00"         # mode 1
+    out = bytearray(d)
+    out[0x20:0xB0] = hdr
+    out[0xB0:0x130] = st[0xD0:0x150]
+    try:
+        return _kirk().cmd1(bytes(out[0x20:])), None
+    except KirkError:
+        return None
+
+
+_DECRYPT_TYPES = (_decrypt_type0, _decrypt_type1, _decrypt_type2)
+
+
+def _gzip_inflate(data):
+    try:
+        return zlib.decompressobj(31).decompress(data)
+    except zlib.error as e:
+        raise IsoError("gzip decompression failed: %s" % e)
+
+
+def decrypt_psp_module(data):
+    """Decrypt an encrypted PSP module (~PSP, i.e. EBOOT.BIN) to its ELF.
+
+    Tries the open-source decrypt types 0 / 1 / 2 first (retail payloads),
+    then falls back to the unencrypted shapes PPSSPP accepts (plain ELF or
+    gzip behind the 0x150 header). Returns (elf_bytes, header dict).
+    Raises IsoError with the tag if nothing worked."""
+    hdr = parse_psp_header(data)
+    module = data[:hdr["psp_size"]] if 0 < hdr["psp_size"] <= len(data) else data
+    payload = None
+    kind = None
+    for fn in _DECRYPT_TYPES:
+        res = fn(module)
+        if res:
+            payload, kind = res[0], fn.__name__
+            break
+    if payload is None:
+        # not encrypted (or unknown tag): plain ELF / gzip behind the header
+        if len(module) >= 0x154 and module[0x150:0x154] == b"\x7fELF":
+            payload, kind = module[0x150:hdr["psp_size"]], "plain elf"
+        elif (len(module) >= 0x152 and (hdr["comp_attribute"] & 1)
+              and module[0x150:0x152] == b"\x1f\x8b"):
+            payload, kind = _gzip_inflate(
+                module[0x150:hdr["psp_size"]]), "gzip"
+        else:
+            raise IsoError(
+                "cannot decrypt ~PSP module '%s' (tag 0x%08X not in the "
+                "open-source key tables)" % (hdr["modname"] or "?", hdr["tag"]))
+    if payload[:2] == b"\x1f\x8b":
+        payload, kind = _gzip_inflate(payload), kind + "+gzip"
+    elif payload[:4] in (b"KL4E", b"KL3E", b"2RLZ"):
+        raise IsoError(
+            "module '%s' uses %s compression - not supported"
+            % (hdr["modname"] or "?", payload[:4].decode("latin-1")))
+    if payload[:4] != b"\x7fELF":
+        raise IsoError(
+            "decrypted module '%s' is not an ELF (starts %s)"
+            % (hdr["modname"] or "?", payload[:4].hex()))
+    hdr["decrypted"] = kind
+    return payload, hdr
+
+
 def parse_pbp(data):
-    """PBP container -> {sfo, icon0, elf}. The ELF/PRX payload sits in one of
-    the tail sections (slot 7 on standard builds, occasionally others), so
-    every section is probed for ELF magic."""
+    """PBP container -> {sfo, icon0, elf, eboot_info}. The ELF/PRX payload
+    sits in one of the tail sections (slot 7 on standard builds, occasionally
+    others), so every section is probed: plain ELF magic first, then ~PSP
+    modules, which are kirk-decrypted (retail / PSN payloads)."""
     if len(data) < 40 or data[:4] != b"\x00PBP":
         raise IsoError("not a PBP file (bad magic)")
     offs = struct.unpack("<8I", data[8:40])
-    out = {"sfo": None, "icon0": None, "elf": None}
+    out = {"sfo": None, "icon0": None, "elf": None, "eboot_info": None}
     for i in range(8):
         end = offs[i + 1] if i + 1 < 8 else len(data)
         if not (0 <= offs[i] <= end <= len(data)):
@@ -3843,6 +4972,10 @@ def parse_pbp(data):
             out["icon0"] = sec
         elif sec[:4] == b"\x7fELF":
             out["elf"] = sec
+        elif sec[:4] == PSP_MAGIC and out["elf"] is None:
+            elf, hdr = decrypt_psp_module(sec)
+            out["elf"] = elf
+            out["eboot_info"] = hdr
     if out["elf"] is None:
         raise IsoError("no ELF/PRX payload found inside the PBP")
     return out
@@ -4034,20 +5167,50 @@ def fb_to_ppm(mem, fb, w=PSP_FW_WIDTH, h=PSP_FW_HEIGHT, zoom=1):
     return _ppm_565(raw, w, h, zoom)
 
 
-def run_eboot(path, frames=10, input_bits=0, trace=False, verbose=False):
-    """Load and run an EBOOT.PBP headless - the CLI/test entry point.
-    Returns (cpu, hle, ppms)."""
-    with open(path, "rb") as f:
-        pbp = parse_pbp(f.read())
-    mem = Memory()
-    info = load_psp_elf(mem, pbp["elf"], root_dir=os.path.dirname(os.path.abspath(path)))
+def ppm_to_rows(ppm):
+    """P6 PPM bytes -> rows of (r, g, b) tuples (the decode_png shape), so a
+    frame can be re-encoded with encode_png for screenshots."""
+    parts = ppm.split(b"\n", 3)
+    w, h = (int(x) for x in parts[1].split())
+    pix = parts[3]
+    rows = []
+    for y in range(h):
+        base = y * w * 3
+        rows.append(tuple(zip(pix[base:base + w * 3:3],
+                              pix[base + 1:base + w * 3:3],
+                              pix[base + 2:base + w * 3:3])))
+    return rows
+
+
+def iso_load_eboot(iso):
+    """Read an ISO/CSO's PSP_GAME/SYSDIR/EBOOT.BIN and turn it into a
+    loadable ELF: kirk-decrypted for retail modules, plain ELF for homebrew
+    ones. Returns (elf_bytes, header dict). Raises IsoError."""
+    rec = iso.find("PSP_GAME/SYSDIR/EBOOT.BIN")
+    data = iso.read_extent(rec["lba"], rec["size"])
+    if data[:4] == b"\x7fELF":
+        return data, {"modname": "?", "decrypted": "plain elf"}
+    return decrypt_psp_module(data)
+
+
+def boot_elf(mem, elf, root_dir=None):
+    """Common EBOOT boot sequence: load the ELF, wire CPU + HLE, set the
+    stack. Returns (cpu, hle, info)."""
+    info = load_psp_elf(mem, elf, root_dir=root_dir)
     cpu = MIPS(mem)
-    cpu.trace = trace
     cpu.start(info["entry"])
     hle = info["hle"]
     hle.cpu = cpu
     cpu.hle = hle
     cpu.r[29] = PSP_STACK_TOP - 64
+    return cpu, hle, info
+
+
+def run_module(elf, frames=10, input_bits=0, trace=False, verbose=False):
+    """Load and run a decrypted module ELF headless. Returns (cpu, hle, ppms)."""
+    mem = Memory()
+    cpu, hle, _info = boot_elf(mem, elf)
+    cpu.trace = trace
     ppms = []
     for i in range(frames):
         hle.buttons = input_bits
@@ -4060,6 +5223,16 @@ def run_eboot(path, frames=10, input_bits=0, trace=False, verbose=False):
                 print("frame %d: %s" % (i, e))
             ppms.append(b"")
     return cpu, hle, ppms
+
+
+def run_eboot(path, frames=10, input_bits=0, trace=False, verbose=False):
+    """Load and run an EBOOT.PBP headless - the CLI/test entry point.
+    Encrypted payloads (~PSP, retail / PSN) are kirk-decrypted first.
+    Returns (cpu, hle, ppms)."""
+    with open(path, "rb") as f:
+        pbp = parse_pbp(f.read())
+    return run_module(pbp["elf"], frames=frames, input_bits=input_bits,
+                      trace=trace, verbose=verbose)
 
 
 # ----------------------------------------------------------------- cli ------
@@ -4095,22 +5268,21 @@ def cmd_inspect(args):
     except IsoError as e:
         print(hint("no PARAM.SFO: {}".format(e)))
     try:
-        rec = iso.find("PSP_GAME/SYSDIR/EBOOT.BIN")
-        head = iso.read_extent(rec["lba"], min(16, rec["size"]))
-        if head[:4] == b"\x7EPSP":
-            print(
-                paint("eboot      ", C.BOLD)
-                + "retail (encrypted) - CPU execution out of scope for now"
-            )
-        elif head[:4] == b"\x7fELF":
-            print(
-                paint("eboot      ", C.BOLD)
-                + "homebrew ELF - unencrypted, loadable by a future version"
-            )
-        else:
-            print(paint("eboot      ", C.BOLD) + "unknown header " + head[:4].hex())
-    except IsoError:
-        print(hint("no EBOOT.BIN found"))
+        elf, hdr = iso_load_eboot(iso)
+        note = ""
+        kind = hdr.get("decrypted") or ""
+        if kind.startswith("_decrypt"):
+            note = " - kirk-decrypted (tag 0x%08X)" % hdr["tag"]
+        elif kind:
+            note = " - " + kind
+        modname = hdr.get("modname") or "?"
+        print(
+            paint("eboot      ", C.BOLD)
+            + "module '{}'{}, {} bytes - bootable (shell: press O; CLI: boot)".format(
+                modname, note, len(elf))
+        )
+    except IsoError as e:
+        print(hint("EBOOT.BIN: {}".format(e)))
 
 
 def cmd_icon(args):
@@ -4215,12 +5387,86 @@ def cmd_run(args):
         print(hint("screenshot: " + args.shot))
 
 
+def cmd_boot(args):
+    """Boot a real EBOOT: .pbp (homebrew or kirk-encrypted), or an
+    .iso/.cso whose EBOOT.BIN gets decrypted, and run some frames."""
+    path = args.file
+    elf, hdr, title = None, None, None
+    if path.lower().endswith(".pbp"):
+        with open(path, "rb") as f:
+            pbp = parse_pbp(f.read())
+        elf, hdr = pbp["elf"], pbp.get("eboot_info")
+        if pbp.get("sfo"):
+            try:
+                title = str(parse_sfo(pbp["sfo"]).get("TITLE"))
+            except IsoError:
+                pass
+    else:
+        iso = IsoReader(path)
+        elf, hdr = iso_load_eboot(iso)
+        try:
+            rec = iso.find("PSP_GAME/PARAM.SFO")
+            title = str(parse_sfo(iso.read_extent(rec["lba"], rec["size"])).get("TITLE"))
+        except IsoError:
+            pass
+    name = (hdr or {}).get("modname") or title or os.path.basename(path)
+    kind = (hdr or {}).get("decrypted") or "plain elf"
+    print(paint("module", C.BOLD) + ": {}  ({})".format(name, kind))
+    cpu, hle, ppms = run_module(elf, frames=args.frames,
+                                input_bits=_input_bits(args.input),
+                                trace=args.trace, verbose=args.verbose)
+    if hle.stdout:
+        print(paint("output", C.BOLD) + ": " + " ".join(hle.stdout[-60:]))
+    if hle.missing:
+        print(hint("unimplemented imports called: " + ", ".join(hle.missing)))
+    if args.shot and ppms and ppms[-1]:
+        with open(args.shot, "wb") as f:
+            f.write(encode_png(ppm_to_rows(ppms[-1])))
+        print(hint("screenshot: " + args.shot))
+    print(paint("frames", C.BOLD) + ": {}  steps: {}".format(args.frames, cpu.steps))
+
+
+def _input_bits(names):
+    bits = 0
+    for name in (names or "").split(","):
+        name = name.strip().lower()
+        if name in ("up", "w"):
+            bits |= 4
+        elif name in ("down", "s"):
+            bits |= 8
+        elif name in ("left", "a"):
+            bits |= 1
+        elif name in ("right", "d"):
+            bits |= 2
+        elif name in ("cross", "z"):
+            bits |= 16
+        elif name in ("circle", "x"):
+            bits |= 32
+        elif name in ("square", "q"):
+            bits |= 64
+        elif name in ("triangle", "e"):
+            bits |= 128
+        elif name == "start":
+            bits |= PSP_BTN_START
+        elif name == "select":
+            bits |= PSP_BTN_SELECT
+    return bits
+
+
 def main():
     _enable_windows_vt()
     p = argparse.ArgumentParser(
         prog="pspzero", description="from-scratch PSP emulator lab (see README)"
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("boot", help="boot a real EBOOT (.pbp / .iso / .cso)")
+    s.add_argument("file")
+    s.add_argument("--frames", type=int, default=60)
+    s.add_argument("--input", default="", help="held inputs: up,down,left,right,cross,...")
+    s.add_argument("--shot", default=None, help="save the last frame as a PNG")
+    s.add_argument("--trace", action="store_true", help="print every instruction")
+    s.add_argument("--verbose", action="store_true")
 
     s = sub.add_parser("inspect", help="parse a PSP game image (.iso / .cso)")
     s.add_argument("image")
@@ -4254,6 +5500,7 @@ def main():
     args = p.parse_args()
     try:
         {
+            "boot": cmd_boot,
             "inspect": cmd_inspect,
             "icon": cmd_icon,
             "sfo": cmd_sfo,
