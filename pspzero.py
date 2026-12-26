@@ -14,9 +14,10 @@ here is written against the raw formats:
                                          ID, renders the game's icon
   terminal tools    pspzero-cli.bat      inspect / icon / sfo / dis / run
 
-This will not run retail games yet (their EBOOT.BIN is encrypted) - it is the
-real foundation: filesystem, image formats, a true MIPS CPU interpreter with
-delay slots, and VRAM video output. See README for the roadmap.
+Homebrew EBOOTs run for real: press O and open a homebrew EBOOT.PBP - the PRX
+loader + relocations + ~100 PSP SDK imports (HLE) execute genuine compiler-built
+MIPS code. Retail games stay out of reach (their EBOOT.BIN is encrypted, and the
+GE/GPU is still on the roadmap). See README for details and the roadmap.
 
 Usage (terminal tools):
   pspzero.py inspect GAME.iso            image type, file tree, metadata
@@ -31,6 +32,7 @@ import argparse
 import os
 import struct
 import sys
+import time
 import zlib
 
 # ---------------------------------------------------------------- colors ----
@@ -414,19 +416,27 @@ class MemError(Exception):
 
 
 class Memory:
-    """PSP-style address space (simplified): RAM at 0x00000000, VRAM at
-    0x04000000 (the PSP's real VRAM base). Little-endian, like the PSP."""
+    """PSP-style address space (simplified): one flat RAM covering the kernel
+    window (demos live at 0x00010000) AND the user window 0x08800000-0x09FFFFFF
+    where real EBOOTs load, plus VRAM at 0x04000000 with its kseg mirrors
+    (0x44000000 cached-kernel, 0xA4000000 uncached - pspsdk's debug screen
+    draws through 0x44000000). Little-endian, like the PSP."""
 
     def __init__(self):
-        self.ram = bytearray(16 * 1024 * 1024)
+        self.ram = bytearray(0x0A000000)   # 160 MB: 0x00000000-0x09FFFFFF
         self.vram = bytearray(2 * 1024 * 1024)
 
     def _sel(self, addr, n):
-        if 0 <= addr <= len(self.ram) - n:
-            return self.ram, addr
-        base = 0x04000000
-        if base <= addr <= base + len(self.vram) - n:
-            return self.vram, addr - base
+        a = addr & 0xFFFFFFFF
+        if a & 0x80000000:                # kseg0/kseg1 -> physical address
+            a &= 0x1FFFFFFF
+        if a & 0x04000000:                # VRAM physical window incl. mirrors
+            voff = a & 0x01FFFFFF
+            if voff <= len(self.vram) - n:
+                return self.vram, voff
+            raise MemError("segfault: 0x%08X is not mapped" % (addr & 0xFFFFFFFF))
+        if 0 <= a <= len(self.ram) - n:
+            return self.ram, a
         raise MemError("segfault: 0x%08X is not mapped" % (addr & 0xFFFFFFFF))
 
     def r8(self, a):
@@ -501,14 +511,19 @@ class MIPS:
         self.r[REG["sp"]] = STACK_TOP
         self.hi = 0
         self.lo = 0
+        self.fpr = [0] * 32     # FPU registers as raw 32-bit patterns
+        self.fcsr = 0
         self.pc = 0
         self.npc = 0
         self.running = True
         self.frame_done = False
+        self._nullify = False
         self.exit_code = 0
         self.output = []
         self.trace = False
         self.steps = 0
+        # HLE import layer (set by the EBOOT loader; None for demos)
+        self.hle = None
         # block cache (see run_frame): pc -> (closure, instruction count)
         self._blocks = {}
         # address range covered by compiled blocks; any store inside clears them
@@ -526,12 +541,26 @@ class MIPS:
         pc = self.pc
         if pc & 3:
             raise CpuError("PC not aligned: 0x%08X" % pc)
+        if self.hle is not None:
+            fn = self.hle.stubs.get(pc)
+            if fn is not None:
+                newpc = self.hle.call(fn, pc)
+                self.pc = (newpc if newpc is not None
+                           else self.r[31] & 0xFFFFFFFF)
+                self.npc = (self.pc + 4) & 0xFFFFFFFF
+                self.steps += 2
+                return
         word = self.m.r32(pc)
         if self.trace:
             sys.stdout.write("%08X  %08X  %s\n" % (pc, word, disasm_line(word, pc)))
         target = self._exec(word, pc)
         self.r[0] = 0
         self.steps += 1
+        if target is None and self._nullify:
+            self._nullify = False  # branch-likely fell through: skip its slot
+            self.pc = (pc + 8) & 0xFFFFFFFF
+            self.npc = (pc + 12) & 0xFFFFFFFF
+            return
         self.pc = self.npc
         self.npc = (target if target is not None else self.npc + 4) & 0xFFFFFFFF
 
@@ -578,13 +607,21 @@ class MIPS:
             if fn == 0:
                 R[rd] = (R[rt] << sh) & 0xFFFFFFFF
             elif fn == 2:
-                R[rd] = R[rt] >> sh
+                if rs & 1:  # rotr (MIPS32r2)
+                    k = sh & 31
+                    R[rd] = ((R[rt] >> k) | (R[rt] << (32 - k))) & 0xFFFFFFFF if k else R[rt]
+                else:
+                    R[rd] = R[rt] >> sh
             elif fn == 3:
                 R[rd] = (_s32(R[rt]) >> sh) & 0xFFFFFFFF
             elif fn == 4:
                 R[rd] = (R[rt] << (R[rs] & 31)) & 0xFFFFFFFF
             elif fn == 6:
-                R[rd] = R[rt] >> (R[rs] & 31)
+                if sh & 1:  # rotrv (MIPS32r2)
+                    k = R[rs] & 31
+                    R[rd] = ((R[rt] >> k) | (R[rt] << (32 - k))) & 0xFFFFFFFF if k else R[rt]
+                else:
+                    R[rd] = R[rt] >> (R[rs] & 31)
             elif fn == 7:
                 R[rd] = (_s32(R[rt]) >> (R[rs] & 31)) & 0xFFFFFFFF
             elif fn == 8:
@@ -596,6 +633,8 @@ class MIPS:
                 return self._sys(pc)
             elif fn == 13:
                 raise CpuError("break at 0x%08X" % pc)
+            elif fn == 15:  # sync: nothing to do for a single-hart emulator
+                return None
             elif fn == 16:
                 R[rd] = self.hi
             elif fn == 17:
@@ -636,6 +675,12 @@ class MIPS:
                 R[rd] = R[rs] ^ R[rt]
             elif fn == 39:
                 R[rd] = (~(R[rs] | R[rt])) & 0xFFFFFFFF
+            elif fn in (44, 45):  # dadd/daddu: Allegrex 64-bit add, 32-bit here
+                if rd:
+                    R[rd] = (R[rs] + R[rt]) & 0xFFFFFFFF
+            elif fn in (46, 47):  # dsub/dsubu
+                if rd:
+                    R[rd] = (R[rs] - R[rt]) & 0xFFFFFFFF
             elif fn == 42:
                 R[rd] = 1 if _s32(R[rs]) < _s32(R[rt]) else 0
             elif fn == 43:
@@ -651,13 +696,31 @@ class MIPS:
                     "unknown instruction 0x%08X (SPECIAL fn=%d) at 0x%08X" % (word, fn, pc)
                 )
             return None
-        if op == 1:  # REGIMM branches
+        if op == 16:  # COP0: homebrew only touches it lightly - fake reads
+            if rs == 0:   # mfc0: report a benign zero (Status=0 etc.)
+                R[rt] = 0
+                return None
+            if rs == 4:   # mtc0: ignore
+                return None
+            raise CpuError("unsupported COP0 op rs=%d at 0x%08X" % (rs, pc))
+        if op == 17:
+            return self._fpu(word, pc)
+        if op in (53, 61):  # ldc1 / sdc1: 64-bit FPU loads, rare
+            return self._fpu(word, pc)
+        if op in (47, 51):  # cache / pref: hints, nothing to do
+            return None
+        if op == 1:  # REGIMM branches (incl. branch-likely + link forms)
             v = _s32(R[rs])
-            take = (v < 0) if rt in (0, 16) else (v >= 0)
-            if rt in (16, 17):
+            if rt in (0, 16, 2, 18):    # bltz / bltzal / bltzl / bltzall
+                take = v < 0
+            else:                       # bgez / bgezal / bgezl / bgezall
+                take = v >= 0
+            if rt >= 16:                # al forms link unconditionally
                 R[31] = (pc + 8) & 0xFFFFFFFF
             if take:
                 return (pc + 4 + (simm << 2)) & 0xFFFFFFFF
+            if rt in (2, 3, 18, 19):    # likely not taken: nullify delay slot
+                self._nullify = True
             return None
         if op == 2:  # j
             return (self.npc & 0xF0000000) | ((word & 0x03FFFFFF) << 2)
@@ -671,6 +734,15 @@ class MIPS:
         if op == 5:
             if R[rs] != R[rt]:
                 return (pc + 4 + (simm << 2)) & 0xFFFFFFFF
+            return None
+        if op in (20, 21, 22, 23):  # beql / bnel / blezl / bgtzl
+            take = ((R[rs] == R[rt]) if op == 20 else
+                    (R[rs] != R[rt]) if op == 21 else
+                    (_s32(R[rs]) <= 0) if op == 22 else
+                    (_s32(R[rs]) > 0))
+            if take:
+                return (pc + 4 + (simm << 2)) & 0xFFFFFFFF
+            self._nullify = True  # likely not taken: skip the delay slot
             return None
         if op == 6:
             if _s32(R[rs]) <= 0:
@@ -715,14 +787,21 @@ class MIPS:
                 self.lo = acc & 0xFFFFFFFF
                 self.hi = (acc >> 32) & 0xFFFFFFFF
                 return None
-            if fn == 32:  # clz: count leading zeros
-                R[rd] = 32 - R[rs].bit_length()
+            if fn == 32 or fn == 36:  # clz / dclz (Allegrex 64-bit forms)
+                if rd:
+                    R[rd] = 32 - R[rs].bit_length()
                 return None
-            if fn == 33:  # clo: count leading ones
-                R[rd] = 32 - ((~R[rs]) & 0xFFFFFFFF).bit_length()
+            if fn == 33 or fn == 37:  # clo / dclo
+                if rd:
+                    R[rd] = 32 - ((~R[rs]) & 0xFFFFFFFF).bit_length()
+                return None
+            if fn == 36:  # mfic: read interrupt-enable state (none here)
+                R[rt] = 0
+                return None
+            if fn == 38:  # mtic: set interrupt-enable state (no-op here)
                 return None
             raise CpuError("unknown SPECIAL2 fn=%d at 0x%08X" % (fn, pc))
-        if op == 31:  # SPECIAL3 BSHFL (Allegrex MIPS32r2): seb/seh/wsbh
+        if op == 31:  # SPECIAL3 (Allegrex MIPS32r2): seb/seh/wsbh + ext/ins
             if fn == 32:
                 if sh == 16:  # seb: sign-extend lowest byte
                     v = R[rt] & 0xFF
@@ -736,8 +815,24 @@ class MIPS:
                     v = R[rt]
                     R[rd] = ((((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF))) & 0xFFFFFFFF
                     return None
+            if fn == 0:   # ext rt, rs, pos(sa), size(msbd=rd, so size=rd+1)
+                R[rt] = (R[rs] >> sh) & ((1 << (rd + 1)) - 1)
+                return None
+            if fn == 4:   # ins rt, rs, pos(sa), size(rd-sa+1)
+                size = rd - sh + 1
+                if size > 0:
+                    mask = ((1 << size) - 1) << sh
+                    R[rt] = (R[rt] & ~mask & 0xFFFFFFFF) | ((R[rs] << sh) & mask)
+                return None
             raise CpuError("unknown SPECIAL3 fn=%d sa=%d at 0x%08X" % (fn, sh, pc))
         addr = (R[rs] + simm) & 0xFFFFFFFF
+        if op in (48, 50):  # ll / sc (ll = lw; sc = store + report success)
+            if op == 48:
+                R[rt] = m.r32(addr)
+            else:
+                m.w32(addr, R[rt])
+                R[rt] = 1
+            return None
         if op == 32:  # lb
             v = m.r8(addr)
             R[rt] = (v | 0xFFFFFF00) & 0xFFFFFFFF if v & 0x80 else v
@@ -823,20 +918,28 @@ class MIPS:
                 return "sys"
             if fn == 13:
                 return "bad"
-            if fn in (0, 2, 3, 4, 6, 7, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27,
-                      32, 33, 34, 35, 36, 37, 38, 39, 42, 43):
+            if fn in (0, 2, 3, 4, 6, 7, 10, 11, 15, 16, 17, 18, 19, 24, 25, 26, 27,
+                      32, 33, 34, 35, 36, 37, 38, 39, 42, 43, 44, 45, 46, 47):
                 return "line"
             return "bad"
-        if op == 1 or op in (2, 3, 4, 5, 6, 7):
-            return "branch"
+        if op == 1 or op in (2, 3, 4, 5, 6, 7, 20, 21, 22, 23):
+            return "branch"  # incl. branch-likely (beql/bnel/blezl/bgtzl)
         if op in (8, 9, 10, 11, 12, 13, 14, 15):
             return "line"
+        if op == 16:  # COP0 mfc0/mtc0 only
+            return "line" if ((word >> 21) & 31) in (0, 4) else "bad"
+        if op in (17, 53, 61, 47, 51):  # COP1 FPU / ldc1 / sdc1 / cache / pref
+            return "line"
+        if op in (48, 50):  # ll / sc
+            return "line"
         if op == 28:
-            return "line" if (word & 63) in (0, 1, 2, 4, 5, 32, 33) else "bad"
-        if op == 31:  # SPECIAL3 BSHFL: seb/seh/wsbh
+            return "line" if (word & 63) in (0, 1, 2, 4, 5, 32, 33, 36, 37, 38) else "bad"
+        if op == 31:  # SPECIAL3: seb/seh/wsbh + ext/ins
             fn = word & 63
             sa = (word >> 6) & 31
-            return "line" if fn == 32 and sa in (2, 16, 24) else "bad"
+            if fn == 32:
+                return "line" if sa in (2, 16, 24) else "bad"
+            return "line" if fn in (0, 4) else "bad"
         if op in (32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46):
             return "line"
         return "bad"
@@ -853,14 +956,18 @@ class MIPS:
         imm = word & 0xFFFF
         simm = imm - 0x10000 if imm & 0x8000 else imm
         RL, VRB = self._ram_len, 0x04000000
-        VRE = VRB + self._vr_len
+        VRL = self._vr_len
         if op == 0:  # SPECIAL
             if fn == 0:
                 if rd:
                     out.append("R[%d] = (R[%d] << %d) & 0xFFFFFFFF" % (rd, rt, sh))
             elif fn == 2:
                 if rd:
-                    out.append("R[%d] = R[%d] >> %d" % (rd, rt, sh))
+                    if rs & 1:  # rotr
+                        out.append("_k = %d" % sh)
+                        out.append("R[%d] = ((R[%d] >> _k) | (R[%d] << (32 - _k))) & 0xFFFFFFFF if _k else R[%d]" % (rd, rt, rt, rt))
+                    else:
+                        out.append("R[%d] = R[%d] >> %d" % (rd, rt, sh))
             elif fn == 3:
                 if rd:
                     out.append("R[%d] = (s32(R[%d]) >> %d) & 0xFFFFFFFF" % (rd, rt, sh))
@@ -869,7 +976,11 @@ class MIPS:
                     out.append("R[%d] = (R[%d] << (R[%d] & 31)) & 0xFFFFFFFF" % (rd, rt, rs))
             elif fn == 6:
                 if rd:
-                    out.append("R[%d] = R[%d] >> (R[%d] & 31)" % (rd, rt, rs))
+                    if sh & 1:  # rotrv
+                        out.append("_k = R[%d] & 31" % rs)
+                        out.append("R[%d] = ((R[%d] >> _k) | (R[%d] << (32 - _k))) & 0xFFFFFFFF if _k else R[%d]" % (rd, rt, rt, rt))
+                    else:
+                        out.append("R[%d] = R[%d] >> (R[%d] & 31)" % (rd, rt, rs))
             elif fn == 7:
                 if rd:
                     out.append("R[%d] = (s32(R[%d]) >> (R[%d] & 31)) & 0xFFFFFFFF" % (rd, rt, rs))
@@ -921,6 +1032,12 @@ class MIPS:
             elif fn == 39:
                 if rd:
                     out.append("R[%d] = (~(R[%d] | R[%d])) & 0xFFFFFFFF" % (rd, rs, rt))
+            elif fn in (44, 45):  # dadd/daddu (32-bit semantics)
+                if rd:
+                    out.append("R[%d] = (R[%d] + R[%d]) & 0xFFFFFFFF" % (rd, rs, rt))
+            elif fn in (46, 47):  # dsub/dsubu
+                if rd:
+                    out.append("R[%d] = (R[%d] - R[%d]) & 0xFFFFFFFF" % (rd, rs, rt))
             elif fn == 42:
                 if rd:
                     out.append("R[%d] = 1 if s32(R[%d]) < s32(R[%d]) else 0" % (rd, rs, rt))
@@ -977,16 +1094,22 @@ class MIPS:
                 out.append("cpu.lo = _c & 0xFFFFFFFF")
                 out.append("cpu.hi = (_c >> 32) & 0xFFFFFFFF")
                 return
-            if fn == 32:  # clz
+            if fn in (32, 36):  # clz / dclz
                 if rd:
                     out.append("R[%d] = 32 - R[%d].bit_length()" % (rd, rs))
                 return
-            if fn == 33:  # clo
+            if fn in (33, 37):  # clo / dclo
                 if rd:
                     out.append("R[%d] = 32 - ((~R[%d]) & 0xFFFFFFFF).bit_length()" % (rd, rs))
                 return
+            if fn == 36:  # mfic
+                if rt:
+                    out.append("R[%d] = 0" % rt)
+                return
+            if fn == 38:  # mtic
+                return
             return
-        if op == 31:  # SPECIAL3 BSHFL: seb / seh / wsbh (Allegrex)
+        if op == 31:  # SPECIAL3 (Allegrex MIPS32r2): seb/seh/wsbh + ext/ins
             if fn == 32 and sh == 16:  # seb
                 if rd:
                     out.append("_v = R[%d] & 0xFF" % rt)
@@ -999,28 +1122,62 @@ class MIPS:
                 if rd:
                     out.append("_v = R[%d]" % rt)
                     out.append("R[%d] = (((_v & 0x00FF00FF) << 8) | ((_v >> 8) & 0x00FF00FF)) & 0xFFFFFFFF" % rd)
+            elif fn == 0 and rt:  # ext rt, rs, pos(sa), size(msbd=rd, so rd+1)
+                out.append("R[%d] = (R[%d] >> %d) & %d" % (rt, rs, sh, (1 << (rd + 1)) - 1))
+            elif fn == 4:  # ins rt, rs, pos(sa), size(rd-sa+1)
+                _sz = rd - sh + 1
+                if _sz > 0:
+                    out.append("_m = %d" % (((1 << _sz) - 1) << sh))
+                    out.append("R[%d] = (R[%d] & ~_m & 0xFFFFFFFF) | ((R[%d] << %d) & _m)" % (rt, rt, rs, sh))
+            return
+        if op == 16:  # COP0: mfc0 reports 0, mtc0 ignored
+            if ((word >> 21) & 31) == 0 and rt:
+                out.append("R[%d] = 0" % rt)
+            return
+        if op in (17, 53, 61):  # COP1 (FPU) + ldc1/sdc1 via one helper
+            out.append("cpu._fpu(%d, %d)" % (word, pc))
+            return
+        if op in (47, 51):  # cache / pref: nothing to do
             return
         # --- memory ops: inline RAM/VRAM fast path, helper fallback otherwise
         addr = "R[%d]" % rs if simm == 0 else "(R[%d] + %d) & 0xFFFFFFFF" % (rs, simm)
-        if op == 35:  # lw
+        if op in (48, 50):  # ll / sc: ll = lw; sc = store + always succeeds
+            if op == 48:
+                if rt:
+                    out.append("_a = " + addr)
+                    out.append("R[%d] = fbl(48, _a, %d)" % (rt, pc))
+            else:
+                out.append("_a = " + addr)
+                out.append("fbs(43, _a, R[%d], %d)" % (rt, pc))
+                if rt:
+                    out.append("R[%d] = 1" % rt)
+            return
+        VRB = 0x04000000
+        if op == 35:  # lw - VRAM (incl. 0x44/0xA4 mirrors) first, then RAM
             if rt:
                 out.append("_a = " + addr)
-                out.append("if _a < %d and not _a & 3:" % (RL - 3))
+                out.append("if _a & 0x04000000:")
+                out.append("    _o = _a & 0x01FFFFFF")
+                out.append("    if _o <= %d and not _a & 3:" % (VRL - 4))
+                out.append("        R[%d] = int.from_bytes(vram[_o:_o + 4], 'little')" % rt)
+                out.append("    else:")
+                out.append("        R[%d] = fbl(35, _a, %d)" % (rt, pc))
+                out.append("elif _a < %d and not _a & 3:" % (RL - 3))
                 out.append("    R[%d] = int.from_bytes(ram[_a:_a + 4], 'little')" % rt)
-                out.append("elif %d <= _a < %d and not _a & 3:" % (VRB, VRE - 3))
-                out.append("    _o = _a - %d" % VRB)
-                out.append("    R[%d] = int.from_bytes(vram[_o:_o + 4], 'little')" % rt)
                 out.append("else:")
                 out.append("    R[%d] = fbl(35, _a, %d)" % (rt, pc))
             return
         if op in (33, 37):  # lh / lhu
             if rt:
                 out.append("_a = " + addr)
-                out.append("if _a < %d and not _a & 1:" % (RL - 1))
+                out.append("if _a & 0x04000000:")
+                out.append("    _o = _a & 0x01FFFFFF")
+                out.append("    if _o <= %d and not _a & 1:" % (VRL - 2))
+                out.append("        _v = int.from_bytes(vram[_o:_o + 2], 'little')")
+                out.append("    else:")
+                out.append("        _v = fbl(%d, _a, %d)" % (op, pc))
+                out.append("elif _a < %d and not _a & 1:" % (RL - 1))
                 out.append("    _v = int.from_bytes(ram[_a:_a + 2], 'little')")
-                out.append("elif %d <= _a < %d and not _a & 1:" % (VRB, VRE - 1))
-                out.append("    _o = _a - %d" % VRB)
-                out.append("    _v = int.from_bytes(vram[_o:_o + 2], 'little')")
                 out.append("else:")
                 out.append("    _v = fbl(%d, _a, %d)" % (op, pc))
                 if op == 33:
@@ -1031,10 +1188,14 @@ class MIPS:
         if op in (32, 36):  # lb / lbu
             if rt:
                 out.append("_a = " + addr)
-                out.append("if _a < %d:" % RL)
+                out.append("if _a & 0x04000000:")
+                out.append("    _o = _a & 0x01FFFFFF")
+                out.append("    if _o < %d:" % VRL)
+                out.append("        _v = vram[_o]")
+                out.append("    else:")
+                out.append("        _v = fbl(%d, _a, %d)" % (op, pc))
+                out.append("elif _a < %d:" % RL)
                 out.append("    _v = ram[_a]")
-                out.append("elif %d <= _a < %d:" % (VRB, VRE))
-                out.append("    _v = vram[_a - %d]" % VRB)
                 out.append("else:")
                 out.append("    _v = fbl(%d, _a, %d)" % (op, pc))
                 if op == 32:
@@ -1042,25 +1203,32 @@ class MIPS:
                 else:
                     out.append("R[%d] = _v" % rt)
             return
-        if op == 43:  # sw - value hoisted once; VRAM checked first (the
-            # display surface is where demo code stores most)
+        if op == 43:  # sw - VRAM (incl. mirrors) checked first: the display
+            # surface is where most frame-time stores go
             out.append("_a = " + addr)
             out.append("_v = %s" % ("_Z4" if rt == 0 else "R[%d].to_bytes(4, 'little')" % rt))
-            out.append("if %d <= _a < %d and not _a & 3:" % (VRB, VRE - 3))
-            out.append("    _o = _a - %d" % VRB)
-            out.append("    vram[_o:_o + 4] = _v")
+            out.append("if _a & 0x04000000:")
+            out.append("    _o = _a & 0x01FFFFFF")
+            out.append("    if _o <= %d and not _a & 3:" % (VRL - 4))
+            out.append("        vram[_o:_o + 4] = _v")
+            out.append("    else:")
+            out.append("        fbs(43, _a, R[%d], %d)" % (rt, pc))
             out.append("elif _a < %d and not _a & 3:" % (RL - 3))
             out.append("    ram[_a:_a + 4] = _v")
             out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
             out.append("else:")
             out.append("    fbs(43, _a, R[%d], %d)" % (rt, pc))
             return
-        if op == 41:  # sh
+        if op == 41:  # sh (hardware keeps the low 16 bits of the register,
+            # so mask before converting - GCC freely uses li -1 for 0xFFFF)
             out.append("_a = " + addr)
-            out.append("_v = %s" % ("_Z2" if rt == 0 else "R[%d].to_bytes(2, 'little')" % rt))
-            out.append("if %d <= _a < %d and not _a & 1:" % (VRB, VRE - 1))
-            out.append("    _o = _a - %d" % VRB)
-            out.append("    vram[_o:_o + 2] = _v")
+            out.append("_v = %s" % ("_Z2" if rt == 0 else "(R[%d] & 0xFFFF).to_bytes(2, 'little')" % rt))
+            out.append("if _a & 0x04000000:")
+            out.append("    _o = _a & 0x01FFFFFF")
+            out.append("    if _o <= %d and not _a & 1:" % (VRL - 2))
+            out.append("        vram[_o:_o + 2] = _v")
+            out.append("    else:")
+            out.append("        fbs(41, _a, R[%d], %d)" % (rt, pc))
             out.append("elif _a < %d and not _a & 1:" % (RL - 1))
             out.append("    ram[_a:_a + 2] = _v")
             out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
@@ -1070,8 +1238,12 @@ class MIPS:
         if op == 40:  # sb
             out.append("_a = " + addr)
             out.append("_v = %s" % ("0" if rt == 0 else "R[%d] & 0xFF" % rt))
-            out.append("if %d <= _a < %d:" % (VRB, VRE))
-            out.append("    vram[_a - %d] = _v" % VRB)
+            out.append("if _a & 0x04000000:")
+            out.append("    _o = _a & 0x01FFFFFF")
+            out.append("    if _o < %d:" % VRL)
+            out.append("        vram[_o] = _v")
+            out.append("    else:")
+            out.append("        fbs(40, _a, R[%d], %d)" % (rt, pc))
             out.append("elif _a < %d:" % RL)
             out.append("    ram[_a] = _v")
             out.append("    if cell[0] <= _a < cell[1]: blocks.clear()")
@@ -1087,10 +1259,131 @@ class MIPS:
                 out.append("fbx(%d, _a, R[%d], %d)" % (word, rt, pc))
             return
 
+    # --------------------------------------- FPU (COP1, single precision) --
+    # The Allegrex FPU the way homebrew actually uses it: single-precision
+    # arithmetic, int/float conversions and ordered compares. Registers are
+    # stored as raw 32-bit patterns so mfc1/mtc1 bit-moves are exact.
+    _FPU_CC = {  # cond code (funct & 15) -> lambda(a, b)
+        0: lambda a, b: False, 2: lambda a, b: a == b, 3: lambda a, b: a == b,
+        4: lambda a, b: a < b, 5: lambda a, b: a < b, 6: lambda a, b: a <= b,
+        7: lambda a, b: False, 8: lambda a, b: False, 9: lambda a, b: False,
+        10: lambda a, b: a == b, 11: lambda a, b: a == b, 12: lambda a, b: a < b,
+        13: lambda a, b: a < b, 14: lambda a, b: a <= b, 15: lambda a, b: a <= b,
+    }
+
+    def _fg(self, i):
+        import struct as _s
+        return _s.unpack("<f", _s.pack("<I", self.fpr[i] & 0xFFFFFFFF))[0]
+
+    def _fs_(self, i, v):
+        import struct as _s
+        try:
+            self.fpr[i] = _s.unpack("<I", _s.pack("<f", v))[0]
+        except (OverflowError, ValueError):
+            self.fpr[i] = 0x7F800000 | (0x80000000 if v < 0 else 0)  # inf
+
+    def _fpu(self, word, pc):
+        R = self.r
+        op = word >> 26
+        rs = (word >> 21) & 31
+        rt = (word >> 16) & 31
+        fs = (word >> 11) & 31
+        fd = (word >> 6) & 31
+        fn = word & 63
+        if op == 53:  # ldc1: 64-bit load into an fpr pair
+            import struct as _s
+            addr = (R[(word >> 21) & 31] + (word & 0xFFFF)
+                    - (0x10000 if word & 0x8000 else 0)) & 0xFFFFFFFF
+            self.fpr[fs] = self.m.r32(addr)
+            self.fpr[fs | 1] = self.m.r32(addr + 4)
+            return None
+        if op == 61:  # sdc1
+            import struct as _s
+            addr = (R[(word >> 21) & 31] + (word & 0xFFFF)
+                    - (0x10000 if word & 0x8000 else 0)) & 0xFFFFFFFF
+            self.m.w32(addr, self.fpr[fs])
+            self.m.w32(addr + 4, self.fpr[fs | 1])
+            return None
+        if rs == 0:  # mfc1
+            R[rt] = self.fpr[fs] & 0xFFFFFFFF
+            return None
+        if rs == 4:  # mtc1
+            self.fpr[fs] = R[rt] & 0xFFFFFFFF
+            return None
+        if rs == 2:  # cfc1
+            R[rt] = self.fcsr if rt == 31 else 0
+            return None
+        if rs == 6:  # ctc1
+            if rt == 31:
+                self.fcsr = R[rt]
+            return None
+        if rs == 8:  # bc1f/bc1t (+ likely forms)
+            cc = (word >> 18) & 7
+            bit = (word >> 16) & 1
+            cond = (self.fcsr >> (23 + cc)) & 1
+            take = 1 if cond == bit else 0
+            simm = word & 0xFFFF
+            if simm & 0x8000:
+                simm -= 0x10000
+            if take:
+                return (pc + 4 + (simm << 2)) & 0xFFFFFFFF
+            if rt >= 2:  # bc1fl/bc1tl not taken: nullify the delay slot
+                self._nullify = True
+            return None
+        if rs == 20:  # W fmt: cvt.s.w
+            if fn == 32:
+                v = _s32(self.fpr[fs])
+                self._fs_(fd, float(v))
+            return None
+        if rs == 16:  # S fmt
+            a = self._fg(fs)
+            if fn in (48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63):
+                b = self._fg(ft)
+                import math as _m
+                if _m.isnan(a) or _m.isnan(b):
+                    res = fn & 15 in (1, 3, 5, 7, 9, 11, 13, 15)  # unordered
+                else:
+                    cc = self._FPU_CC.get(fn & 15)
+                    res = cc(a, b) if cc else False
+                if res:
+                    self.fcsr |= 1 << 23
+                else:
+                    self.fcsr &= ~(1 << 23) & 0xFFFFFFFF
+                return None
+            b = self._fg(ft)
+            if fn == 0:   # add.s
+                self._fs_(fd, a + b)
+            elif fn == 1:  # sub.s
+                self._fs_(fd, a - b)
+            elif fn == 2:  # mul.s
+                self._fs_(fd, a * b)
+            elif fn == 3:  # div.s
+                try:
+                    self._fs_(fd, a / b)
+                except ZeroDivisionError:
+                    self._fs_(fd, float("inf") if a > 0 else
+                              float("-inf") if a < 0 else float("nan"))
+            elif fn == 5:  # abs.s
+                self._fs_(fd, abs(a))
+            elif fn == 6:  # mov.s
+                self.fpr[fd] = self.fpr[fs]
+            elif fn == 7:  # neg.s
+                self._fs_(fd, -a)
+            elif fn in (12, 13, 14, 15, 8, 9, 10, 11):  # trunc.w.s & friends
+                if a != a or a in (float("inf"), float("-inf")):
+                    self.fpr[fd] = 0x7FFFFFFF
+                else:
+                    self.fpr[fd] = int(a) & 0xFFFFFFFF  # trunc toward zero
+            else:
+                raise CpuError("unknown FPU op 0x%08X (rs=%d fn=%d) at 0x%08X"
+                               % (word, rs, fn, pc))
+            return None
+        raise CpuError("unknown COP1 op 0x%08X (rs=%d) at 0x%08X" % (word, rs, pc))
+
     # fallbacks used by compiled blocks for the cold paths -------------------
     def _fb_load(self, op, addr, pc):
         m = self.m
-        if op == 35:
+        if op == 35 or op == 48:  # lw / ll
             return m.r32(addr)
         if op in (33, 37):
             v = m.r16(addr)
@@ -1244,6 +1537,7 @@ class MIPS:
             link = None
             tgt = None
             regjmp = None
+            likely = False
             if op == 2:  # j
                 tgt = ((bpc + 4) & 0xF0000000) | ((word & 0x03FFFFFF) << 2)
             elif op == 3:  # jal
@@ -1261,10 +1555,18 @@ class MIPS:
             elif op == 7:
                 cond = "s32(R[%d]) > 0" % rs
                 tgt = taken
-            elif op == 1:  # REGIMM: bltz/bgez/bltzal/bgezal
-                if rt in (16, 17):
+            elif op in (20, 21, 22, 23):  # beql / bnel / blezl / bgtzl
+                likely = True
+                cond = ("R[%d] == R[%d]" % (rs, rt) if op == 20 else
+                        "R[%d] != R[%d]" % (rs, rt) if op == 21 else
+                        "s32(R[%d]) <= 0" % rs if op == 22 else
+                        "s32(R[%d]) > 0" % rs)
+                tgt = taken
+            elif op == 1:  # REGIMM: bltz/bgez (al/l forms)
+                if rt >= 16:  # bltzal/bgezal/bltzall/bgezall link always
                     link = "R[31] = %d" % ((bpc + 8) & M)
-                cond = ("s32(R[%d]) < 0" if rt in (0, 16) else "s32(R[%d]) >= 0") % rs
+                cond = ("s32(R[%d]) < 0" if rt in (0, 16, 2, 18) else "s32(R[%d]) >= 0") % rs
+                likely = rt in (2, 3, 18, 19)
                 tgt = taken
             else:  # jr / jalr (SPECIAL fn 8 / 9)
                 if fn == 9:
@@ -1282,21 +1584,32 @@ class MIPS:
             dpc = bpc + 4
             dword = m.r32(dpc)
             dcls = self._cls(dword)
+            ds_lines = []
             if dcls == "sys":
-                lines.append("cpu._sys(%d)" % dpc)
+                ds_lines.append("cpu._sys(%d)" % dpc)
             elif dcls == "branch":
                 # branch in a delay slot: architecturally unpredictable; run
                 # it through the scalar core and honor whatever it returns
-                lines.append("_r = fbx2(%d, %d)" % (dword, dpc))
+                ds_lines.append("_r = fbx2(%d, %d)" % (dword, dpc))
             else:
-                self._emit_line(dword, dpc, lines)
-            fused = (
-                cond is not None
-                and dcls == "line"
-                and start_pc <= tgt < bpc
-                and (tgt - start_pc) % 4 == 0
-            )
-            if not fused:
+                self._emit_line(dword, dpc, ds_lines)
+            em_likely = likely and dcls != "branch" and cond is not None
+            if em_likely:
+                # branch-likely: the delay slot executes only when taken
+                fused = False
+                lines.append("if _c:")
+                lines.extend("    " + l for l in ds_lines)
+                lines.append("    return (%d, %d)" % (tgt, count))
+                lines.append("return (%d, %d)" % (fall, count - 1))
+            else:
+                lines.extend(ds_lines)
+                fused = (
+                    cond is not None
+                    and dcls == "line"
+                    and start_pc <= tgt < bpc
+                    and (tgt - start_pc) % 4 == 0
+                )
+            if not fused and not em_likely:
                 if dcls == "branch":
                     if cond is not None:
                         lines.append("if _c: return (%d, %d)" % (tgt, count))
@@ -1363,11 +1676,12 @@ class MIPS:
                 src += "    _a = R[%d]\n" % base_r
                 src += "    _f = %s * _nn\n" % vexpr
                 src += "    if _a & 3: raise me('unaligned write32 at 0x%08X' % _a)\n"
-                src += "    if _a + _nn * 4 <= %d:\n" % self._ram_len
+                src += "    if not (_a & 0x04000000) and _a + _nn * 4 <= %d:\n" % self._ram_len
                 src += "        ram[_a:_a + _nn * 4] = _f\n"
                 src += "        if cell[0] < _a + _nn * 4 and cell[1] > _a: blocks.clear()\n"
-                src += "    elif 0x04000000 <= _a and _a + _nn * 4 <= %d:\n" % (0x04000000 + self._vr_len)
-                src += "        vram[_a - 0x04000000:_a + _nn * 4 - 0x04000000] = _f\n"
+                src += "    elif _a & 0x04000000 and (_a & 0x01FFFFFF) + _nn * 4 <= %d:\n" % self._vr_len
+                src += "        _o = _a & 0x01FFFFFF\n"
+                src += "        vram[_o:_o + _nn * 4] = _f\n"
                 src += "    else:\n"
                 src += "        raise me('segfault: 0x%08X is not mapped' % _a)\n"
                 src += "    R[%d] = (_a + _nn * 4) & 0xFFFFFFFF\n" % base_r
@@ -1405,9 +1719,10 @@ class MIPS:
         return len(self._blocks)
 
     def run_frame(self, max_steps=50_000_000):
-        """Execute machine code until the next vsync syscall (frame boundary).
-        Runs on the block cache; with trace=True it uses the exact scalar
-        step() per instruction instead. Returns instructions executed."""
+        """Execute machine code until the next frame boundary: a vsync syscall
+        for demos, an HLE vblank import for EBOOTs. Runs on the block cache;
+        with trace=True it uses the exact scalar step() per instruction
+        instead. Returns instructions executed."""
         if not self.running:
             return 0
         self.frame_done = False
@@ -1418,16 +1733,29 @@ class MIPS:
                 n += 1
             return n
         blocks = self._blocks
+        hle = self.hle
+        hstubs = hle.stubs if hle is not None else None
         pc = self.pc
         steps = 0
         try:
             while not self.frame_done and self.running:
                 if steps >= max_steps:
+                    if hle is not None:
+                        hle.no_vblank = True
+                        break  # EBOOT without vblank waits: end the frame anyway
                     raise CpuError(
                         "frame did not finish within {} steps - runaway code?".format(max_steps)
                     )
                 if pc & 3:
                     raise CpuError("PC not aligned: 0x%08X" % pc)
+                if hstubs is not None:
+                    fn = hstubs.get(pc)
+                    if fn is not None:
+                        newpc = hle.call(fn, pc)
+                        steps += 2
+                        pc = (newpc if newpc is not None
+                              else self.r[31] & 0xFFFFFFFF)
+                        continue
                 blk = blocks.get(pc)
                 if blk is None:
                     blk = self._compile_block(pc)
@@ -2295,20 +2623,10 @@ def _zoom_table(zoom):
     return t
 
 
-def vram_to_ppm(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT, zoom=1):
-    """VRAM -> PPM bytes: what the tkinter window blits to screen each frame.
-    Pure bytes-object operations (translate / big-int OR / slice assignment),
-    so the whole conversion - including integer zoom - runs at C speed with
-    zero dependencies. Tk's photo handler decodes P6 natively."""
+def _ppm_planes(rp, gp, bp, w, h, zoom=1):
+    """Assemble a P6 PPM from three packed R/G/B planes (w*h bytes each) with
+    integer nearest-neighbour zoom - shared by the 565 and 8888 blit paths."""
     n = w * h
-    v = bytes(mem.vram[: n * 2])
-    evens = v[0::2]
-    odds = v[1::2]
-    rp = odds.translate(_RTAB)
-    bp = evens.translate(_BTAB)
-    ga = evens.translate(_GA)
-    gb = odds.translate(_GB)
-    gp = (int.from_bytes(ga, "big") | int.from_bytes(gb, "big")).to_bytes(n, "big")
     if zoom == 1:
         out = bytearray(3 * n)
         out[0::3] = rp
@@ -2361,6 +2679,27 @@ def vram_to_ppm(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT, zoom=1):
     return ("P6\n{} {}\n255\n".format(w * zoom, h * zoom)).encode("ascii") + bytes(out)
 
 
+def _ppm_565(v, w, h, zoom=1):
+    """Packed RGB565 bytes -> PPM. Pure bytes-object operations (translate /
+    big-int OR / slice assignment), so the whole conversion - including
+    integer zoom - runs at C speed with zero dependencies."""
+    n = w * h
+    evens = v[0::2]
+    odds = v[1::2]
+    rp = odds.translate(_RTAB)
+    bp = evens.translate(_BTAB)
+    ga = evens.translate(_GA)
+    gb = odds.translate(_GB)
+    gp = (int.from_bytes(ga, "big") | int.from_bytes(gb, "big")).to_bytes(n, "big")
+    return _ppm_planes(rp, gp, bp, w, h, zoom)
+
+
+def vram_to_ppm(mem, w=DEMO_WIDTH, h=DEMO_HEIGHT, zoom=1):
+    """VRAM -> PPM bytes: what the tkinter window blits to screen each frame.
+    Tk's photo handler decodes P6 natively."""
+    return _ppm_565(bytes(mem.vram[: w * h * 2]), w, h, zoom)
+
+
 def run_frames(cpu, frames, input_bits=0, max_steps=50_000_000):
     """Step the CPU through N display frames. Demo ROMs end a frame with
     syscall 60 (vsync), exactly like real PSP homebrew waits for the display."""
@@ -2370,6 +2709,1357 @@ def run_frames(cpu, frames, input_bits=0, max_steps=50_000_000):
         if input_bits:
             cpu.m.w32(INPUT_ADDR, input_bits)
         cpu.run_frame(max_steps)
+
+
+# ============================================================ eboot mode ====
+# Real homebrew EBOOTs: a .PBP container wrapping a pspsdk-built MIPS ELF/PRX
+# that calls PSP SDK functions through NID import stubs. This section loads
+# them like the PSP kernel does - segments, relocations, import tables - and
+# services the SDK calls in Python (HLE): display, controls, threads, memory,
+# files, power, time. The heavy lifting (printf, font rendering, game logic)
+# still runs as real machine code on the CPU core.
+
+PSP_USER_BASE = 0x08804000   # where the PSP kernel maps user modules
+PSP_STACK_TOP = 0x09FFF000   # main thread stack top
+ET_PSP_PRX = 0xFFA0          # e_type of a relocatable PSP PRX
+SHT_PSPREL = 0x700000A0      # section type of PSP relocation tables
+PSP_FW_WIDTH = 480
+PSP_FW_HEIGHT = 272
+
+# our shell key bits -> sceCtrlButtons mask
+PSP_BTN = {
+    1:  0x00000080,   # Left  -> LEFT
+    2:  0x00000020,   # Right -> RIGHT
+    4:  0x00000010,   # Up    -> UP
+    8:  0x00000040,   # Down  -> DOWN
+    16: 0x00004000,   # z     -> CROSS
+    32: 0x00002000,   # x     -> CIRCLE
+    64: 0x00008000,   # q     -> SQUARE
+    128: 0x00001000,  # e     -> TRIANGLE
+}
+PSP_BTN_START = 0x00000008
+PSP_BTN_SELECT = 0x00000001
+PSP_BTN_L = 0x00000002
+PSP_BTN_R = 0x00000004
+
+# NIDs serviced by the HLE layer: nid -> (lib, name). Names drive dispatch;
+# NIDs come from psplibdoc (Sony's own tables).
+HLE_NIDS = {}  # filled by _build_hle_table() below
+
+
+def _build_hle_table():
+    """nid -> (lib, function). NIDs are Sony's own, from psplibdoc;
+    only functions with an h_ handler here are listed."""
+    nid = lambda n: int(n, 16)
+    return {
+        nid("02BAAD91"): ("sceCtrl", "sceCtrlGetSamplingCycle"),
+        nid("03444EB4"): ("sceGe_user", "sceGeListSync"),
+        nid("05572A5F"): ("LoadExecForUser", "sceKernelExitGame"),
+        nid("05DB22CE"): ("sceGe_user", "sceGeUnsetCallback"),
+        nid("06A70004"): ("IoFileMgrForUser", "sceIoMkdir"),
+        nid("06FB8A63"): ("UtilsForUser", "sceKernelUtilsMt19937UInt"),
+        nid("092968F4"): ("Kernel_Library", "sceKernelCpuSuspendIntr"),
+        nid("0AFD0D8B"): ("scePower", "scePowerIsBatteryExist"),
+        nid("0CAE832B"): ("sceReg", "sceRegCloseCategory"),
+        nid("0D69BF40"): ("sceReg", "sceRegFlushCategory"),
+        nid("0E20F177"): ("sceDisplay", "sceDisplaySetMode"),
+        nid("109F50BC"): ("IoFileMgrForUser", "sceIoOpen"),
+        nid("1117C65F"): ("IoFileMgrForUser", "sceIoRmdir"),
+        nid("13F592BC"): ("sceAudio", "sceAudioOutputPannedBlocking"),
+        nid("15B6446B"): ("Kernel_Library", "sceKernelUnlockLwMutex"),
+        nid("172D316E"): ("StdioForUser", "sceKernelStdin"),
+        nid("17943399"): ("sceNetInet", "sceNetInetInit"),
+        nid("19CFF145"): ("ThreadManForUser", "sceKernelCreateLwMutex"),
+        nid("1C0D95A6"): ("sceGe_user", "sceGeListEnQueueHead"),
+        nid("1D8A762E"): ("sceReg", "sceRegOpenCategory"),
+        nid("1E490401"): ("scePower", "scePowerIsBatteryCharging"),
+        nid("1F4011E6"): ("sceCtrl", "sceCtrlSetSamplingMode"),
+        nid("1F803938"): ("sceCtrl", "sceCtrlReadBufferPositive"),
+        nid("1FB15A32"): ("ThreadManForUser", "sceKernelSetEventFlag"),
+        nid("2085D15D"): ("scePower", "scePowerGetBatteryLifePercent"),
+        nid("237DBD4F"): ("SysMemUserForUser", "sceKernelAllocPartitionMemory"),
+        nid("278C0DF5"): ("ThreadManForUser", "sceKernelWaitThreadEnd"),
+        nid("27CC57F0"): ("UtilsForUser", "sceKernelLibcTime"),
+        nid("27EB27B8"): ("IoFileMgrForUser", "sceIoLseek"),
+        nid("281928A9"): ("sceNet", "sceNetTerm"),
+        nid("289D82FE"): ("sceDisplay", "sceDisplaySetFrameBuf"),
+        nid("28A8E98A"): ("sceReg", "sceRegGetKeyValue"),
+        nid("28B6489C"): ("ThreadManForUser", "sceKernelDeleteSema"),
+        nid("293B45B8"): ("ThreadManForUser", "sceKernelGetThreadId"),
+        nid("2A2B3DE0"): ("sceUtility", "sceUtilityLoadModule"),
+        nid("2AC9954B"): ("LoadExecForUser", "sceKernelExitGameWithStatus"),
+        nid("2BEFDF23"): ("sceNetApctl", "sceNetApctlGetInfo"),
+        nid("2E0911AA"): ("ModuleMgrForUser", "sceKernelUnloadModule"),
+        nid("328C546A"): ("ThreadManForUser", "sceKernelWaitEventFlagCB"),
+        nid("340B7686"): ("sceUmdUser", "sceUmdGetDiscInfo"),
+        nid("36CDFADE"): ("sceDisplay", "sceDisplayWaitVblank"),
+        nid("39461B4D"): ("sceReg", "sceRegFlushRegistry"),
+        nid("39AF39A6"): ("sceNet", "sceNetInit"),
+        nid("3A622550"): ("sceCtrl", "sceCtrlPeekBufferPositive"),
+        nid("3EE30821"): ("UtilsForUser", "sceKernelDcacheWritebackRange"),
+        nid("3F53E640"): ("ThreadManForUser", "sceKernelSignalSema"),
+        nid("3F7AD767"): ("sceRtc", "sceRtcGetCurrentTick"),
+        nid("402FCF22"): ("ThreadManForUser", "sceKernelWaitEventFlag"),
+        nid("42EC03AC"): ("IoFileMgrForUser", "sceIoWrite"),
+        nid("446D8DE6"): ("ThreadManForUser", "sceKernelCreateThread"),
+        nid("46EBB729"): ("sceUmdUser", "sceUmdCheckMedium"),
+        nid("46F186C3"): ("sceDisplay", "sceDisplayWaitVblankStartCB"),
+        nid("478FE6F5"): ("scePower", "scePowerGetBusClockFrequency"),
+        nid("4AC57943"): ("LoadExecForUser", "sceKernelRegisterExitCallback"),
+        nid("4D4E10EC"): ("sceDisplay", "sceDisplayIsVblank"),
+        nid("4DB1E739"): ("sceUtility", "sceUtilityNetconfInitStart"),
+        nid("4E3A1105"): ("ThreadManForUser", "sceKernelWaitSema"),
+        nid("50F0C1EC"): ("ModuleMgrForUser", "sceKernelStartModule"),
+        nid("54F5FB11"): ("IoFileMgrForUser", "sceIoDevctl"),
+        nid("55C20A00"): ("ThreadManForUser", "sceKernelCreateEventFlag"),
+        nid("55F4717D"): ("IoFileMgrForUser", "sceIoChdir"),
+        nid("586DB82C"): ("sceUsb", "sceUsbActivate"),
+        nid("5DEAC81B"): ("sceNetApctl", "sceNetApctlGetState"),
+        nid("5EC81C55"): ("sceAudio", "sceAudioChReserve"),
+        nid("5F10D406"): ("Kernel_Library", "sceKernelCpuResumeIntr"),
+        nid("60107536"): ("ThreadManForUser", "sceKernelDeleteLwMutex"),
+        nid("60B81F86"): ("sceCtrl", "sceCtrlReadBufferNegative"),
+        nid("68963324"): ("IoFileMgrForUser", "sceIoLseek32"),
+        nid("68DA9E36"): ("ThreadManForUser", "sceKernelDelayThreadCB"),
+        nid("6A2774F3"): ("sceCtrl", "sceCtrlSetSamplingCycle"),
+        nid("6A638D83"): ("IoFileMgrForUser", "sceIoRead"),
+        nid("6B30100F"): ("ThreadManForUser", "sceKernelUnlockMutex"),
+        nid("6B4A146C"): ("sceUmdUser", "sceUmdGetDriveStat"),
+        nid("6D08A871"): ("IoFileMgrForUser", "sceIoUnassign"),
+        nid("6D212BAC"): ("ThreadManForUser", "sceKernelWaitSemaCB"),
+        nid("6FC46853"): ("sceAudio", "sceAudioChRelease"),
+        nid("71BC9871"): ("ThreadManForUser", "sceKernelChangeThreadPriority"),
+        nid("71EC4271"): ("UtilsForUser", "sceKernelLibcGettimeofday"),
+        nid("737486F2"): ("scePower", "scePowerSetClockFrequency"),
+        nid("779103A0"): ("IoFileMgrForUser", "sceIoRename"),
+        nid("79D1C3FA"): ("UtilsForUser", "sceKernelDcacheWritebackAll"),
+        nid("7ED59BC4"): ("sceDisplay", "sceDisplaySetHoldMode"),
+        nid("809CE29B"): ("ThreadManForUser", "sceKernelExitDeleteThread"),
+        nid("810C4BC3"): ("IoFileMgrForUser", "sceIoClose"),
+        nid("812346E4"): ("ThreadManForUser", "sceKernelClearEventFlag"),
+        nid("82826F70"): ("ThreadManForUser", "sceKernelSleepThreadCB"),
+        nid("82BC5777"): ("ThreadManForUser", "sceKernelGetSystemTimeWide"),
+        nid("843FBF43"): ("scePower", "scePowerSetCpuClockFrequency"),
+        nid("87440F5E"): ("scePower", "scePowerIsPowerOnline"),
+        nid("8EB9EC49"): ("sceDisplay", "sceDisplayWaitVblankCB"),
+        nid("8EF08FCE"): ("sceUmdUser", "sceUmdWaitDriveStat"),
+        nid("8EFB3FA2"): ("scePower", "scePowerGetBatteryLifeTime"),
+        nid("92E41280"): ("sceReg", "sceRegOpenRegistry"),
+        nid("94AA61EE"): ("ThreadManForUser", "sceKernelGetThreadCurrentPriority"),
+        nid("977DE386"): ("ModuleMgrForUser", "sceKernelLoadModule"),
+        nid("984C27E7"): ("sceDisplay", "sceDisplayWaitVblankStart"),
+        nid("9ACE131E"): ("ThreadManForUser", "sceKernelSleepThread"),
+        nid("9D9A5BA1"): ("SysMemUserForUser", "sceKernelGetBlockHeadAddr"),
+        nid("9FA03CD3"): ("ThreadManForUser", "sceKernelDeleteThread"),
+        nid("A291F107"): ("SysMemUserForUser", "sceKernelMaxFreeMemSize"),
+        nid("A4FC06A4"): ("sceGe_user", "sceGeSetCallback"),
+        nid("A5DA2406"): ("sceUtility", "sceUtilityGetSystemParamInt"),
+        nid("A66B0120"): ("ThreadManForUser", "sceKernelReferEventFlagStatus"),
+        nid("A6BAB2E9"): ("StdioForUser", "sceKernelStdout"),
+        nid("A9ED66B9"): ("sceNetInet", "sceNetInetTerm"),
+        nid("AA73C935"): ("ThreadManForUser", "sceKernelExitThread"),
+        nid("AB49E76A"): ("sceGe_user", "sceGeListEnQueue"),
+        nid("ACE946E8"): ("IoFileMgrForUser", "sceIoGetstat"),
+        nid("AE5DE6AF"): ("sceUsb", "sceUsbStart"),
+        nid("B011B11F"): ("ThreadManForUser", "sceKernelLockMutex"),
+        nid("B287BD61"): ("sceGe_user", "sceGeDrawSync"),
+        nid("B29DDF9C"): ("IoFileMgrForUser", "sceIoDopen"),
+        nid("B2A628C1"): ("IoFileMgrForUser", "sceIoAssign"),
+        nid("B3EDD0EC"): ("sceNetApctl", "sceNetApctlTerm"),
+        nid("B6D61D02"): ("SysMemUserForUser", "sceKernelFreePartitionMemory"),
+        nid("B7D098C6"): ("ThreadManForUser", "sceKernelCreateMutex"),
+        nid("B7F46618"): ("ModuleMgrForUser", "sceKernelLoadModuleByID"),
+        nid("B8A740F4"): ("IoFileMgrForUser", "sceIoChstat"),
+        nid("B8D7B3FB"): ("scePower", "scePowerSetBusClockFrequency"),
+        nid("BC6FEBC5"): ("ThreadManForUser", "sceKernelReferSemaStatus"),
+        nid("BEA46419"): ("Kernel_Library", "sceKernelLockLwMutex"),
+        nid("BFA98062"): ("UtilsForUser", "sceKernelDcacheInvalidateRange"),
+        nid("C152080A"): ("sceCtrl", "sceCtrlPeekBufferNegative"),
+        nid("C21645A4"): ("sceUsb", "sceUsbGetState"),
+        nid("C2464FA0"): ("sceUsb", "sceUsbStop"),
+        nid("C2DF770E"): ("UtilsForUser", "sceKernelIcacheInvalidateRange"),
+        nid("C41C2853"): ("sceRtc", "sceRtcGetTickResolution"),
+        nid("C572A9C8"): ("sceUsb", "sceUsbDeactivate"),
+        nid("C6183D47"): ("sceUmdUser", "sceUmdActivate"),
+        nid("CA3D34C1"): ("scePower", "scePowerUnlock"),
+        nid("CEADEB47"): ("ThreadManForUser", "sceKernelDelayThread"),
+        nid("D1FF982A"): ("ModuleMgrForUser", "sceKernelStopModule"),
+        nid("D4475AA8"): ("sceReg", "sceRegGetKeyInfo"),
+        nid("D675EBB8"): ("ModuleMgrForUser", "sceKernelSelfStopUnloadModule"),
+        nid("D6D016EF"): ("scePower", "scePowerLock"),
+        nid("D6DA4BA1"): ("ThreadManForUser", "sceKernelCreateSema"),
+        nid("DA6B76A1"): ("sceCtrl", "sceCtrlGetSamplingMode"),
+        nid("E0D68148"): ("sceGe_user", "sceGeListUpdateStallAddr"),
+        nid("E2D56B2D"): ("sceAudio", "sceAudioOutputPanned"),
+        nid("E2F91F9B"): ("sceNetApctl", "sceNetApctlInit"),
+        nid("E3EB004C"): ("IoFileMgrForUser", "sceIoDread"),
+        nid("E47E40E4"): ("sceGe_user", "sceGeEdramGetAddr"),
+        nid("E49BFE92"): ("sceUtility", "sceUtilityUnloadModule"),
+        nid("E7C27D1B"): ("sceRtc", "sceRtcGetCurrentClockLocalTime"),
+        nid("E81CAF8F"): ("ThreadManForUser", "sceKernelCreateCallback"),
+        nid("E83742BA"): ("sceUmdUser", "sceUmdDeactivate"),
+        nid("E860E75E"): ("UtilsForUser", "sceKernelUtilsMt19937Init"),
+        nid("EB092469"): ("IoFileMgrForUser", "sceIoDclose"),
+        nid("EEDA2E54"): ("sceDisplay", "sceDisplayGetFrameBuf"),
+        nid("EF9E4C70"): ("ThreadManForUser", "sceKernelDeleteEventFlag"),
+        nid("F27A9C51"): ("IoFileMgrForUser", "sceIoRemove"),
+        nid("F475845D"): ("ThreadManForUser", "sceKernelStartThread"),
+        nid("F6269B82"): ("sceUtility", "sceUtilityOskInitStart"),
+        nid("F78BA90A"): ("StdioForUser", "sceKernelStderr"),
+        nid("F8170FBE"): ("ThreadManForUser", "sceKernelDeleteMutex"),
+        nid("F919F628"): ("SysMemUserForUser", "sceKernelTotalFreeMemSize"),
+        nid("FA8A5739"): ("sceReg", "sceRegCloseRegistry"),
+        nid("FEE03A2F"): ("scePower", "scePowerGetCpuClockFrequency"),
+    }
+
+
+class PspHLE:
+    """Services PSP SDK imports for a running EBOOT. stubs maps each import
+    stub address to its NID; the CPU dispatches to call() whenever execution
+    lands on one. Handler semantics are minimal-but-honest: enough for
+    pspsdk text/framebuffer homebrew to behave like it does on hardware."""
+
+    def __init__(self, mem, root_dir=None):
+        self.m = mem
+        self.stubs = {}          # stub addr -> nid
+        self.names = {}          # nid -> "lib/name" for diagnostics
+        self.missing = []        # first unimplemented NIDs that got called
+        self.unknown = {}        # nid -> call count
+        self.fb = (0x04000000, 512, 0, 1)  # ptr, stride, fmt, sync
+        self.fb_w, self.fb_h = PSP_FW_WIDTH, PSP_FW_HEIGHT
+        self.buttons = 0         # PSP ctrl button mask (set by the shell)
+        self.stdout = []         # captured prints (strings)
+        self.parked = False      # app finished (ExitThread/ExitGame)
+        self.exit_status = None
+        self.no_vblank = False   # frame was cut off by the step cap
+        self.frames = 0
+        self.uses_ge = False     # app imports the GPU - expect a blank screen
+        self._tid = 0x11
+        self._thread_entry = None
+        self._heap = 0
+        self._blocks = {}
+        self._fds = {}
+        self._dirs = {}
+        self._dir_paths = {}
+        self._rng = None
+        self._t0 = time.monotonic()
+        self._warned = set()
+        self._table = _build_hle_table()
+        for nid, (lib, name) in self._table.items():
+            self.names[nid] = "%s/%s" % (lib, name)
+        # dispatch by (lib, name) so the table stays readable
+        self._disp = {}
+        for meth in dir(self):
+            if meth.startswith("h_"):
+                self._disp[meth[2:]] = getattr(self, meth)
+
+    # ------------------------------------------------------------- call ----
+    def call(self, nid, pc):
+        """Run one import. Returns the new PC (thread start) or None to
+        return to the caller (ra)."""
+        R = self.cpu.r
+        key = self._table.get(nid)
+        name = key[1] if key else self.names.get(nid, "0x%08X" % nid)
+        if key is None or key[1] not in self._disp:
+            self.unknown[nid] = self.unknown.get(nid, 0) + 1
+            if nid not in self._warned:
+                self._warned.add(nid)
+                if len(self.missing) < 12:
+                    self.missing.append(self.names.get(nid, name))
+            R[2] = 0  # pretend success
+            return None
+        return self._disp[key[1]]()
+
+    # ------------------------------------------------------------ args -----
+    def _args(self, n=4):
+        R = self.cpu.r
+        vals = [R[4], R[5], R[6], R[7]]
+        sp = R[29]
+        while len(vals) < n:
+            vals.append(self.m.r32(sp + 16 + 4 * (len(vals) - 4)))
+        return vals
+
+    def _cstr(self, addr, cap=1024):
+        out = bytearray()
+        a = addr
+        while len(out) < cap:
+            b = self.m.r8(a)
+            if b == 0:
+                break
+            out.append(b)
+            a += 1
+        return out.decode("utf-8", "replace")
+
+    def _buf_off(self, addr, n):
+        a = addr & 0xFFFFFFFF
+        if a & 0x80000000:
+            a &= 0x1FFFFFFF
+        if a & 0x04000000:
+            voff = a & 0x01FFFFFF
+            if voff + n <= len(self.m.vram):
+                return self.m.vram, voff
+            return None
+        if a + n <= len(self.m.ram):
+            return self.m.ram, a
+        return None
+
+    # ---------------------------------------------------------- display ----
+    def h_sceDisplaySetMode(self):
+        a = self._args(3)
+        self.fb_w, self.fb_h = a[1], a[2]
+        return None
+
+    def h_sceDisplaySetFrameBuf(self):
+        a = self._args(4)
+        if a[0]:
+            self.fb = (a[0], a[1] or self.fb_w, a[2] & 3, a[3])
+        return None
+
+    def h_sceDisplayGetFrameBuf(self):
+        a = self._args(4)
+        self.m.w32(a[0], self.fb[0])
+        self.m.w32(a[1], self.fb[1])
+        self.m.w32(a[2], self.fb[2])
+        return None
+
+    def h_sceDisplayWaitVblankStart(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceDisplayWaitVblank(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceDisplayWaitVblankCB(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceDisplayWaitVblankStartCB(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceDisplayIsVblank(self):
+        return None  # v0 = 0 (not in vblank) - pacing is shell-side anyway
+
+    def h_sceDisplayIsVblankStart(self):
+        return None
+
+    def h_sceDisplaySetHoldMode(self):
+        return None
+
+    # ------------------------------------------------------------ ctrl -----
+    def _ctrl_struct(self, ptr, buttons):
+        now = int((time.monotonic() - self._t0) * 1000000) & 0xFFFFFFFF
+        data = struct.pack("<II", now, buttons) + bytes(
+            [128, 128, 0, 0, 0, 0, 0, 0])
+        off = self._buf_off(ptr, 16)
+        if off is not None:
+            off[0][off[1]:off[1] + 16] = data
+
+    def h_sceCtrlReadBufferPositive(self):
+        a = self._args(2)
+        self._ctrl_struct(a[0], self.buttons)
+        self.cpu.r[2] = a[1] or 1
+        return None
+
+    def h_sceCtrlPeekBufferPositive(self):
+        a = self._args(2)
+        self._ctrl_struct(a[0], self.buttons)
+        self.cpu.r[2] = a[1] or 1
+        return None
+
+    def h_sceCtrlReadBufferNegative(self):
+        a = self._args(2)
+        self._ctrl_struct(a[0], (~self.buttons) & 0x000FFFFF)
+        self.cpu.r[2] = a[1] or 1
+        return None
+
+    def h_sceCtrlPeekBufferNegative(self):
+        a = self._args(2)
+        self._ctrl_struct(a[0], (~self.buttons) & 0x000FFFFF)
+        self.cpu.r[2] = a[1] or 1
+        return None
+
+    def h_sceCtrlSetSamplingCycle(self):
+        return None
+
+    def h_sceCtrlGetSamplingCycle(self):
+        return None
+
+    def h_sceCtrlSetSamplingMode(self):
+        return None
+
+    def h_sceCtrlGetSamplingMode(self):
+        return None
+
+    # ---------------------------------------------------------- threads ----
+    def h_sceKernelCreateThread(self):
+        a = self._args(6)
+        self._thread_entry = a[1]
+        self._thread_stack = a[3]
+        self.cpu.r[2] = self._tid  # thread id
+        self._tid += 1
+        return None
+
+    def h_sceKernelStartThread(self):
+        a = self._args(3)
+        # copy the arg block onto the fresh thread stack, PSP-style
+        arglen = a[1]
+        argp = a[2]
+        stack = PSP_STACK_TOP
+        if arglen:
+            arglen = min(arglen, 4096)
+            sp = (stack - arglen) & 0xFFFFFFF0
+            off = self._buf_off(sp, arglen)
+            src = self._buf_off(argp, arglen)
+            if off is not None and src is not None:
+                off[0][off[1]:off[1] + arglen] = bytes(src[0][src[1]:src[1] + arglen])
+        else:
+            sp = stack
+        R = self.cpu.r
+        R[29] = sp - 64  # room for a small caller frame
+        R[4] = arglen
+        R[5] = sp
+        R[6] = 0
+        R[7] = 0
+        return self._thread_entry or self.cpu.r[31]
+
+    def h_sceKernelDeleteThread(self):
+        return None
+
+    def h_sceKernelExitThread(self):
+        self.parked = True
+        self.exit_status = _s32(self.cpu.r[4])
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelExitDeleteThread(self):
+        self.parked = True
+        self.exit_status = _s32(self.cpu.r[4])
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelSleepThread(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelSleepThreadCB(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelDelayThread(self):
+        self.cpu.frame_done = True  # 1 simulated frame per delay call
+        return None
+
+    def h_sceKernelDelayThreadCB(self):
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelGetThreadId(self):
+        self.cpu.r[2] = self._tid - 1
+        return None
+
+    def h_sceKernelGetThreadCurrentPriority(self):
+        self.cpu.r[2] = 0x20
+        return None
+
+    def h_sceKernelChangeThreadPriority(self):
+        return None
+
+    def h_sceKernelWaitThreadEnd(self):
+        return None
+
+    def h_sceKernelCreateCallback(self):
+        self.cpu.r[2] = 0x51
+        return None
+
+    def h_sceKernelGetSystemTimeWide(self):
+        self.cpu.r[2] = int((time.monotonic() - self._t0) * 1000000) & 0xFFFFFFFF
+        return None
+
+    # semaphores / event flags / mutexes: immediate-success fakes
+    def h_sceKernelCreateSema(self):
+        self.cpu.r[2] = 0x60
+        return None
+
+    def h_sceKernelDeleteSema(self):
+        return None
+
+    def h_sceKernelWaitSema(self):
+        return None
+
+    def h_sceKernelWaitSemaCB(self):
+        return None
+
+    def h_sceKernelSignalSema(self):
+        return None
+
+    def h_sceKernelReferSemaStatus(self):
+        return None
+
+    def h_sceKernelCreateEventFlag(self):
+        self.cpu.r[2] = 0x70
+        return None
+
+    def h_sceKernelDeleteEventFlag(self):
+        return None
+
+    def h_sceKernelSetEventFlag(self):
+        return None
+
+    def h_sceKernelClearEventFlag(self):
+        return None
+
+    def h_sceKernelWaitEventFlag(self):
+        return None
+
+    def h_sceKernelWaitEventFlagCB(self):
+        return None
+
+    def h_sceKernelReferEventFlagStatus(self):
+        return None
+
+    def h_sceKernelCreateLwMutex(self):
+        return None
+
+    def h_sceKernelDeleteLwMutex(self):
+        return None
+
+    def h_sceKernelLockLwMutex(self):
+        return None
+
+    def h_sceKernelUnlockLwMutex(self):
+        return None
+
+    def h_sceKernelCreateMutex(self):
+        self.cpu.r[2] = 0x80
+        return None
+
+    def h_sceKernelDeleteMutex(self):
+        return None
+
+    def h_sceKernelLockMutex(self):
+        return None
+
+    def h_sceKernelUnlockMutex(self):
+        return None
+
+    # ---------------------------------------------------------- sysmem -----
+    def h_sceKernelMaxFreeMemSize(self):
+        self.cpu.r[2] = 0x00E00000  # ~14 MB of user heap
+        return None
+
+    def h_sceKernelAllocPartitionMemory(self):
+        a = self._args(5)
+        size = a[1]
+        addr = (self._heap + 0xFF) & ~0xFF
+        self._heap = addr + max(16, size)
+        if self._heap > 0x00700000:  # heap lives at 0x09800000: stay inside RAM
+            self.cpu.r[2] = 0x80000000  # out of memory
+            return None
+        self._blocks[len(self._blocks) + 1] = 0x09800000 + addr
+        self.cpu.r[2] = len(self._blocks)
+        return None
+
+    def h_sceKernelFreePartitionMemory(self):
+        return None
+
+    def h_sceKernelGetBlockHeadAddr(self):
+        a = self._args(1)
+        self.cpu.r[2] = self._blocks.get(a[0], 0x09800000)
+        return None
+
+    def h_sceKernelTotalFreeMemSize(self):
+        self.cpu.r[2] = 0x00E00000
+        return None
+
+    # -------------------------------------------------------------- io -----
+    def _host_path(self, addr):
+        p = self._cstr(addr)
+        low = p.lower()
+        for pre in ("ms0:/", "ms0:", "disc0:/", "ef0:/"):
+            if low.startswith(pre):
+                rel = p[len(pre):].lstrip("/")
+                base = self.root_dir or "."
+                return os.path.join(base, "memstick", rel)
+        return None  # unsupported device - caller reports not-found
+
+    def h_sceIoOpen(self):
+        a = self._args(3)
+        hp = self._host_path(a[0])
+        if hp is None:
+            self.cpu.r[2] = 0x80020321  # SCE_KERNEL_ERROR_NODEV
+            return None
+        flags = a[1]
+        try:
+            os.makedirs(os.path.dirname(hp) or ".", exist_ok=True)
+            if flags & 0x0300:  # create/trunc
+                f = open(hp, "w+b" if flags & 0x0200 else "r+b" if os.path.exists(hp) else "w+b")
+            else:
+                f = open(hp, "rb")
+        except OSError:
+            self.cpu.r[2] = 0x80020321
+            return None
+        fd = max(4, len(self._fds) + 4)
+        self._fds[fd] = f
+        self.cpu.r[2] = fd
+        return None
+
+    def h_sceIoClose(self):
+        a = self._args(1)
+        f = self._fds.pop(a[0], None)
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        return None
+
+    def h_sceIoRead(self):
+        a = self._args(3)
+        f = self._fds.get(a[0])
+        if f is None:
+            self.cpu.r[2] = 0
+            return None
+        data = f.read(a[2])
+        off = self._buf_off(a[1], len(data))
+        if off is not None:
+            off[0][off[1]:off[1] + len(data)] = data
+        self.cpu.r[2] = len(data)
+        return None
+
+    def h_sceIoWrite(self):
+        a = self._args(3)
+        if a[0] in (1, 2):  # stdout / stderr
+            data = b""
+            src = self._buf_off(a[1], min(a[2], 8192))
+            if src is not None:
+                data = bytes(src[0][src[1]:src[1] + min(a[2], 8192)])
+            text = data.decode("utf-8", "replace")
+            self.stdout.append(text)
+            if len(self.stdout) > 40:
+                del self.stdout[: len(self.stdout) - 40]
+            self.cpu.r[2] = a[2]
+            return None
+        f = self._fds.get(a[0])
+        if f is None:
+            self.cpu.r[2] = 0
+            return None
+        src = self._buf_off(a[1], a[2])
+        data = bytes(src[0][src[1]:src[1] + a[2]]) if src is not None else b""
+        try:
+            f.write(data)
+            self.cpu.r[2] = a[2]
+        except OSError:
+            self.cpu.r[2] = 0
+        return None
+
+    def h_sceIoLseek(self):
+        a = self._args(4)
+        f = self._fds.get(a[0])
+        if f is None:
+            self.cpu.r[2] = 0
+            return None
+        off64 = a[1] | (self.m.r32(self.cpu.r[29] + 16) << 32)  # 64-bit offset on stack
+        if a[1] & 0x80000000:
+            off64 = _s32(a[1])
+        f.seek(off64, {0: 0, 1: 1, 2: 2}.get(a[2], 0))
+        self.cpu.r[2] = f.tell() & 0xFFFFFFFF
+        return None
+
+    def h_sceIoLseek32(self):
+        a = self._args(3)
+        f = self._fds.get(a[0])
+        if f is None:
+            self.cpu.r[2] = 0
+            return None
+        f.seek(_s32(a[1]), {0: 0, 1: 1, 2: 2}.get(a[2], 0))
+        self.cpu.r[2] = f.tell() & 0xFFFFFFFF
+        return None
+
+    def h_sceIoGetstat(self):
+        a = self._args(2)
+        hp = self._host_path(a[0])
+        if hp is None or not os.path.exists(hp):
+            self.cpu.r[2] = 0x80020321
+            return None
+        st = os.stat(hp)
+        mode = 0x21FF if os.path.isfile(hp) else 0x11FF  # SCE_S_IFREG/IFDIR | 0777
+        rec = struct.pack("<II", mode, 0, st.st_size, 0, 0, 0, 0, 0, 0, 0)
+        off = self._buf_off(a[1], len(rec))
+        if off is not None:
+            off[0][off[1]:off[1] + len(rec)] = rec
+        return None
+
+    def h_sceIoChstat(self):
+        return None
+
+    def h_sceIoRemove(self):
+        a = self._args(1)
+        hp = self._host_path(a[0])
+        if hp:
+            try:
+                os.remove(hp)
+            except OSError:
+                pass
+        return None
+
+    def h_sceIoMkdir(self):
+        a = self._args(2)
+        hp = self._host_path(a[0])
+        if hp:
+            try:
+                os.makedirs(hp, exist_ok=True)
+            except OSError:
+                pass
+        return None
+
+    def h_sceIoRmdir(self):
+        a = self._args(1)
+        hp = self._host_path(a[0])
+        if hp:
+            try:
+                os.rmdir(hp)
+            except OSError:
+                pass
+        return None
+
+    def h_sceIoChdir(self):
+        return None
+
+    def h_sceIoRename(self):
+        return None
+
+    def h_sceIoDevctl(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceIoAssign(self):
+        return None
+
+    def h_sceIoUnassign(self):
+        return None
+
+    def h_sceIoDopen(self):
+        a = self._args(1)
+        hp = self._host_path(a[0])
+        if hp is None or not os.path.isdir(hp):
+            self.cpu.r[2] = 0x80020321
+            return None
+        did = len(self._dirs) + 1
+        self._dirs[did] = sorted(os.listdir(hp))
+        self._dir_paths[did] = hp
+        self.cpu.r[2] = did
+        return None
+
+    def h_sceIoDread(self):
+        a = self._args(2)
+        entries = self._dirs.get(a[0])
+        if not entries:
+            self.cpu.r[2] = 0  # end of directory
+            return None
+        name = entries.pop(0)
+        mode = 0x21FF
+        rec = struct.pack("<II", mode, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        rec = rec + name.encode("utf-8", "replace")[:250].ljust(256, b"\x00") + b"\x00" * 4
+        off = self._buf_off(a[1], len(rec))
+        if off is not None:
+            off[0][off[1]:off[1] + len(rec)] = rec
+        self.cpu.r[2] = 1
+        return None
+
+    def h_sceIoDclose(self):
+        self._dirs.pop(self.cpu.r[4], None)
+        return None
+
+    # ----------------------------------------------------------- stdio -----
+    def h_sceKernelStdout(self):
+        self.cpu.r[2] = 1
+        return None
+
+    def h_sceKernelStderr(self):
+        self.cpu.r[2] = 2
+        return None
+
+    def h_sceKernelStdin(self):
+        self.cpu.r[2] = 0
+        return None
+
+    # ------------------------------------------------------ module/exit ----
+    def h_sceKernelExitGame(self):
+        self.parked = True
+        self.exit_status = 0
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelExitGameWithStatus(self):
+        self.parked = True
+        self.exit_status = _s32(self.cpu.r[4])
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelRegisterExitCallback(self):
+        return None
+
+    def h_sceKernelLoadModule(self):
+        self.cpu.r[2] = 0x80020130  # SCE_KERNEL_ERROR_UNSUPPORTED_PRX_TYPE
+        return None
+
+    def h_sceKernelLoadModuleByID(self):
+        self.cpu.r[2] = 0x80020130
+        return None
+
+    def h_sceKernelStartModule(self):
+        self.cpu.r[2] = 2
+        return None
+
+    def h_sceKernelStopModule(self):
+        return None
+
+    def h_sceKernelUnloadModule(self):
+        return None
+
+    def h_sceKernelSelfStopUnloadModule(self):
+        self.parked = True
+        self.cpu.frame_done = True
+        return None
+
+    def h_sceKernelCpuSuspendIntr(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelCpuResumeIntr(self):
+        return None
+
+    # ----------------------------------------------------------- power -----
+    def h_scePowerSetClockFrequency(self):
+        return None
+
+    def h_scePowerSetCpuClockFrequency(self):
+        return None
+
+    def h_scePowerSetBusClockFrequency(self):
+        return None
+
+    def h_scePowerGetCpuClockFrequency(self):
+        self.cpu.r[2] = 333
+        return None
+
+    def h_scePowerGetBusClockFrequency(self):
+        self.cpu.r[2] = 166
+        return None
+
+    def h_scePowerIsPowerOnline(self):
+        self.cpu.r[2] = 1
+        return None
+
+    def h_scePowerIsBatteryExist(self):
+        self.cpu.r[2] = 1
+        return None
+
+    def h_scePowerIsBatteryCharging(self):
+        return None
+
+    def h_scePowerGetBatteryLifePercent(self):
+        self.cpu.r[2] = 88
+        return None
+
+    def h_scePowerGetBatteryLifeTime(self):
+        self.cpu.r[2] = 200
+        return None
+
+    def h_scePowerLock(self):
+        self.cpu.r[2] = 1
+        return None
+
+    def h_scePowerUnlock(self):
+        self.cpu.r[2] = 1
+        return None
+
+    # ------------------------------------------------------------- rtc -----
+    def h_sceRtcGetTickResolution(self):
+        self.cpu.r[2] = 1000000
+        return None
+
+    def h_sceRtcGetCurrentTick(self):
+        a = self._args(1)
+        us = int((time.monotonic() - self._t0) * 1000000)
+        off = self._buf_off(a[0], 8)
+        if off is not None:
+            off[0][off[1]:off[1] + 8] = struct.pack("<Q", us)
+        return None
+
+    def h_sceRtcGetCurrentClockLocalTime(self):
+        a = self._args(1)
+        t = time.localtime()
+        rec = struct.pack("<HHHHHHHHI", t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour,
+                          t.tm_min, t.tm_sec, t.tm_yday, t.tm_isdst, 0)
+        off = self._buf_off(a[0], 16)
+        if off is not None:
+            off[0][off[1]:off[1] + 16] = rec
+        return None
+
+    # ----------------------------------------------------------- utils -----
+    def h_sceKernelUtilsMt19937Init(self):
+        a = self._args(1)
+        self._rng = _mt19937(a[0] or 5489)
+        return None
+
+    def h_sceKernelUtilsMt19937UInt(self):
+        self.cpu.r[2] = self._rng() if self._rng else 0
+        return None
+
+    def h_sceKernelLibcGettimeofday(self):
+        a = self._args(2)
+        us = int((time.monotonic() - self._t0) * 1000000)
+        rec = struct.pack("<II", us // 1000000, us % 1000000)
+        off = self._buf_off(a[0], 8)
+        if off is not None:
+            off[0][off[1]:off[1] + 8] = rec
+        return None
+
+    def h_sceKernelLibcTime(self):
+        self.cpu.r[2] = 1729400000  # a fixed, sane epoch time
+        return None
+
+    def h_sceKernelDcacheWritebackAll(self):
+        return None
+
+    def h_sceKernelDcacheWritebackRange(self):
+        return None
+
+    def h_sceKernelDcacheInvalidateRange(self):
+        return None
+
+    def h_sceKernelIcacheInvalidateRange(self):
+        return None
+
+    # --------------------------------------- benign: ge/audio/net/usb/etc --
+    def h_sceGeEdramGetAddr(self):
+        self.cpu.r[2] = 0x04000000
+        return None
+
+    def h_sceGeListEnQueue(self):
+        self.uses_ge = True
+        self.cpu.r[2] = 1
+        return None
+
+    def h_sceGeListEnQueueHead(self):
+        self.uses_ge = True
+        self.cpu.r[2] = 1
+        return None
+
+    def h_sceGeListUpdateStallAddr(self):
+        return None
+
+    def h_sceGeListSync(self):
+        return None
+
+    def h_sceGeDrawSync(self):
+        return None
+
+    def h_sceGeSetCallback(self):
+        self.cpu.r[2] = 0x90
+        return None
+
+    def h_sceGeUnsetCallback(self):
+        return None
+
+    def h_sceAudioChReserve(self):
+        self.cpu.r[2] = 8
+        return None
+
+    def h_sceAudioChRelease(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceAudioOutputPannedBlocking(self):
+        return None
+
+    def h_sceAudioOutputPanned(self):
+        return None
+
+    def h_sceNetInit(self):
+        return None
+
+    def h_sceNetTerm(self):
+        return None
+
+    def h_sceNetApctlInit(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceNetApctlTerm(self):
+        return None
+
+    def h_sceNetApctlGetInfo(self):
+        self.cpu.r[2] = 0x80010000
+        return None
+
+    def h_sceNetApctlGetState(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceNetInetInit(self):
+        return None
+
+    def h_sceNetInetTerm(self):
+        return None
+
+    def h_sceUmdCheckMedium(self):
+        return None
+
+    def h_sceUmdGetDiscInfo(self):
+        self.cpu.r[2] = 0x80010000
+        return None
+
+    def h_sceUmdActivate(self):
+        return None
+
+    def h_sceUmdDeactivate(self):
+        return None
+
+    def h_sceUmdGetDriveStat(self):
+        self.cpu.r[2] = 0x10  # ready
+        return None
+
+    def h_sceUmdWaitDriveStat(self):
+        return None
+
+    def h_sceRegOpenRegistry(self):
+        self.cpu.r[2] = 0x7
+        return None
+
+    def h_sceRegCloseRegistry(self):
+        return None
+
+    def h_sceRegOpenCategory(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceRegCloseCategory(self):
+        return None
+
+    def h_sceRegFlushRegistry(self):
+        return None
+
+    def h_sceRegFlushCategory(self):
+        return None
+
+    def h_sceRegGetKeyInfo(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceRegGetKeyValue(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceUtilityGetSystemParamInt(self):
+        a = self._args(2)
+        val = 1  # PSP_SYSTEMPARAM_INT_PARAM? benign default
+        off = self._buf_off(a[1], 4)
+        if off is not None:
+            off[0][off[1]:off[1] + 4] = struct.pack("<I", val)
+        return None
+
+    def h_sceUtilityLoadModule(self):
+        return None
+
+    def h_sceUtilityUnloadModule(self):
+        return None
+
+    def h_sceUtilityNetconfInitStart(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceUtilityOskInitStart(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceUsbStart(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceUsbStop(self):
+        return None
+
+    def h_sceUsbGetState(self):
+        self.cpu.r[2] = 0x80020321
+        return None
+
+    def h_sceUsbActivate(self):
+        return None
+
+    def h_sceUsbDeactivate(self):
+        return None
+
+
+def _mt19937(seed):
+    """MT19937 generator (host-side, matches the PSP's algorithm)."""
+    state = [0] * 624
+    state[0] = seed & 0xFFFFFFFF
+    for i in range(1, 624):
+        state[i] = (1812433253 * (state[i - 1] ^ (state[i - 1] >> 30)) + i) & 0xFFFFFFFF
+    idx = 624
+
+    def gen():
+        nonlocal idx
+        while True:
+            if idx >= 624:
+                for i in range(624):
+                    y = (state[i] & 0x80000000) | (state[(i + 1) % 624] & 0x7FFFFFFF)
+                    state[i] = state[(i + 397) % 624] ^ (y >> 1)
+                    if y & 1:
+                        state[i] ^= 0x9908B0DF
+                idx = 0
+            y = state[idx]
+            idx += 1
+            y ^= y >> 11
+            y ^= (y << 7) & 0x9D2C5680
+            y ^= (y << 15) & 0xEFC60000
+            y ^= y >> 18
+            yield y & 0xFFFFFFFF
+
+    g = gen()
+    return lambda: next(g)
+
+
+def parse_pbp(data):
+    """PBP container -> {sfo, icon0, elf}. The ELF/PRX payload sits in one of
+    the tail sections (slot 7 on standard builds, occasionally others), so
+    every section is probed for ELF magic."""
+    if len(data) < 40 or data[:4] != b"\x00PBP":
+        raise IsoError("not a PBP file (bad magic)")
+    offs = struct.unpack("<8I", data[8:40])
+    out = {"sfo": None, "icon0": None, "elf": None}
+    for i in range(8):
+        end = offs[i + 1] if i + 1 < 8 else len(data)
+        if not (0 <= offs[i] <= end <= len(data)):
+            continue
+        sec = data[offs[i]:end]
+        if i == 0 and sec[:4] == b"\x00PSF":
+            out["sfo"] = sec
+        elif i == 1 and sec[:8] == b"\x89PNG\r\n\x1a\n":
+            out["icon0"] = sec
+        elif sec[:4] == b"\x7fELF":
+            out["elf"] = sec
+    if out["elf"] is None:
+        raise IsoError("no ELF/PRX payload found inside the PBP")
+    return out
+
+
+def load_psp_elf(mem, elf, base=PSP_USER_BASE, root_dir=None):
+    """Load a pspsdk-built user module into RAM the way the PSP kernel does:
+    copy PT_LOAD segments to base, apply PSP relocations (SHT_PSPREL), then
+    walk .lib.stub to bind every import stub to its NID. Returns
+    {entry, module, hle, heap_end}."""
+    if elf[:4] != b"\x7fELF":
+        raise IsoError("payload is not an ELF")
+    e_type, e_machine = struct.unpack("<HH", elf[16:20])
+    if e_machine != 8:
+        raise IsoError("ELF is not MIPS (e_machine=%d)" % e_machine)
+    e_entry, e_phoff = struct.unpack("<II", elf[24:32])
+    e_phnum = struct.unpack("<H", elf[44:46])[0]
+    e_shoff = struct.unpack("<I", elf[32:36])[0]
+    e_shnum = struct.unpack("<H", elf[48:50])[0]
+    e_shstrndx = struct.unpack("<H", elf[50:52])[0]
+
+    # 1. program headers: PT_LOAD at base
+    phdrs = []
+    for i in range(e_phnum):
+        o = e_phoff + i * 32
+        t, off, va, pa, fsz, msz, fl, al = struct.unpack("<8I", elf[o:o + 32])
+        phdrs.append((t, off, va, fsz, msz))
+    # PRX (e_type 0xFFA0) and EXEC files linked near 0 are load-relative and
+    # need relocations; an EXEC already linked into the user window is placed
+    # at its own addresses untouched.
+    needs_reloc = e_type == ET_PSP_PRX or any(
+        t == 1 and va < 0x08000000 for t, _, va, _, _ in phdrs)
+    load_base = base if needs_reloc else 0
+    for t, off, va, fsz, msz in phdrs:
+        if t != 1:  # PT_LOAD
+            continue
+        if load_base + va + msz > len(mem.ram):
+            raise IsoError("module too big for memory")
+        seg = load_base + va
+        mem.ram[seg:seg + fsz] = elf[off:off + fsz]
+        if msz > fsz:
+            mem.ram[seg + fsz:seg + msz] = bytes(msz - fsz)
+
+    # 2. sections: relocation tables + .lib.stub
+    secs = []
+    for i in range(e_shnum):
+        o = e_shoff + i * 40
+        secs.append(struct.unpack("<10I", elf[o:o + 40]))
+    shstr = secs[e_shstrndx] if e_shstrndx < len(secs) else None
+
+    def sname(n):
+        if shstr is None:
+            return ""
+        s = elf[shstr[4] + n:shstr[4] + shstr[5]]
+        return s[:s.index(b"\0")].decode("latin-1")
+
+    # 3. relocations (only for PSP PRX e_type 0xFFA0)
+    _pend = []       # R_MIPS_HI16 sites waiting for their R_MIPS_LO16 pair
+    _hi16_val = 0    # most recent HI16 immediate (JPCSP-style AHL handling)
+    if e_type == ET_PSP_PRX:
+        for w in secs:
+            if w[1] != SHT_PSPREL:
+                continue
+            _, _, _, _, off, size, _, info, _, _ = w
+            for j in range(size // 8):
+                r_off, r_info = struct.unpack("<II", elf[off + j * 8:off + j * 8 + 8])
+                typ = r_info & 0xFF
+                # PSP PRX (pspsdk links at 0, one segment at vaddr 0):
+                # r_offset is the module address of the patch site and the
+                # addends are module addresses, so both shift by the load
+                # base exactly once.
+                a32 = load_base + r_off
+                if a32 + 4 > len(mem.ram):
+                    raise IsoError("relocation out of range")
+                data = int.from_bytes(mem.ram[a32:a32 + 4], "little")
+                S = load_base
+                if typ == 2:      # R_MIPS_32
+                    data = (data + S) & 0xFFFFFFFF
+                elif typ == 4:    # R_MIPS_26
+                    idx = ((data & 0x03FFFFFF) << 2) + S
+                    data = (data & 0xFC000000) | ((idx >> 2) & 0x03FFFFFF)
+                elif typ == 5:    # R_MIPS_HI16 - patched via pending list below
+                    _hi16_val = data & 0xFFFF
+                    _pend.append((a32, data))
+                    continue
+                elif typ == 6:    # R_MIPS_LO16 - also resolves pending HI16s
+                    lo = data & 0xFFFF
+                    ahl = ((_hi16_val << 16) | lo) & 0xFFFFFFFF
+                    res = (ahl + S) & 0xFFFFFFFF
+                    data = (data & 0xFFFF0000) | (res & 0xFFFF)
+                    while _pend:
+                        h32, hdata = _pend.pop()
+                        hres = ((hdata & 0xFFFF) << 16) + lo + S
+                        if lo & 0x8000:
+                            hres -= 0x10000
+                        if hres & 0x8000:
+                            hres += 0x10000
+                        hdata = (hdata & 0xFFFF0000) | ((hres >> 16) & 0xFFFF)
+                        mem.ram[h32:h32 + 4] = hdata.to_bytes(4, "little")
+                elif typ == 1:    # R_MIPS_16
+                    data = (data & 0xFFFF0000) | ((data + S) & 0xFFFF)
+                elif typ == 7:    # R_MIPS_GPREL16 - ignored by the PSP
+                    pass
+                else:
+                    raise IsoError("unsupported relocation type %d" % typ)
+                mem.ram[a32:a32 + 4] = data.to_bytes(4, "little")
+
+    # 4. imports: walk .lib.stub (20-byte entries), bind stubs to NIDs
+    hle = PspHLE(mem, root_dir=root_dir)
+    module_name = "?"
+    for w in secs:
+        if shstr is None:
+            break
+        if sname(w[0]) == ".rodata.sceModuleInfo":
+            mi = elf[w[4]:w[4] + w[5]]
+            module_name = mi[4:32].split(b"\0")[0].decode("latin-1") or "?"
+        if sname(w[0]) != ".lib.stub":
+            continue
+        _, _, _, vaddr, off, size, _, _, _, _ = w
+        for i in range(size // 20):
+            o = off + i * 20
+            name_ptr, _verattr, w2, nidtable, stubtable = struct.unpack(
+                "<IIIII", elf[o:o + 20])
+            count = w2 >> 16
+            if count == 0 or stubtable == 0 or nidtable == 0:
+                continue
+            libname = "?"
+            # name strings live where name_ptr points (module-relative VMA)
+            for w2s in secs:
+                if w2s[1] != 1:  # SHT_PROGBITS
+                    continue
+                if w2s[3] <= name_ptr < w2s[3] + w2s[5]:
+                    fo = w2s[4] + (name_ptr - w2s[3])
+                    libname = elf[fo:fo + 48].split(b"\0")[0].decode("latin-1")
+                    break
+            for k in range(count):
+                # NID tables live in the loaded module: read them from RAM
+                # (nidtable is a module vaddr, not a file offset)
+                nid = int.from_bytes(mem.ram[load_base + nidtable + 4 * k:
+                                             load_base + nidtable + 4 * k + 4], "little")
+                stub_va = load_base + stubtable + 8 * k
+                hle.stubs[stub_va] = nid
+                if nid not in hle.names:
+                    hle.names[nid] = "%s/0x%08X" % (libname, nid)
+                if libname in ("sceGe_user", "sceGe_driver"):
+                    hle.uses_ge = True
+
+    # 5. heap goes above the loaded image
+    heap_end = load_base
+    for t, off, va, fsz, msz in phdrs:
+        if t == 1:
+            heap_end = max(heap_end, load_base + va + msz)
+    hle._heap = 0
+    return {
+        "entry": load_base + e_entry,
+        "module": module_name,
+        "hle": hle,
+        "heap_end": heap_end,
+    }
+
+
+def fb_to_ppm(mem, fb, w=PSP_FW_WIDTH, h=PSP_FW_HEIGHT, zoom=1):
+    """Framebuffer -> PPM at the PSP's 480x272 - the EBOOT-mode blit.
+    Supports the two pixel formats homebrew actually uses (565 and 8888)
+    plus a stride that is wider than the visible width."""
+    ptr, stride, fmt, _ = fb
+    stride = stride or w
+    bpp = 4 if fmt == 3 else 2
+    span = stride * bpp * h
+    a = ptr & 0xFFFFFFFF
+    if a & 0x80000000:
+        a &= 0x1FFFFFFF
+    if a & 0x04000000:
+        voff = a & 0x01FFFFFF
+        if voff + span > len(mem.vram):
+            raise MemError("framebuffer 0x%08X outside VRAM" % (ptr & 0xFFFFFFFF))
+        raw = bytes(mem.vram[voff:voff + span])
+    elif a + span <= len(mem.ram):
+        raw = bytes(mem.ram[a:a + span])
+    else:
+        raise MemError("framebuffer 0x%08X not mapped" % (ptr & 0xFFFFFFFF))
+    if stride != w:
+        rowb = w * bpp
+        raw = b"".join(raw[y * stride * bpp:y * stride * bpp + rowb] for y in range(h))
+    if fmt == 3:
+        # 0xAARRGGBB little-endian: bytes are B G R A per pixel
+        return _ppm_planes(raw[2::4], raw[1::4], raw[0::4], w, h, zoom)
+    # 565 (and, approximated, 5551/4444): the standard demo pipeline
+    return _ppm_565(raw, w, h, zoom)
+
+
+def run_eboot(path, frames=10, input_bits=0, trace=False, verbose=False):
+    """Load and run an EBOOT.PBP headless - the CLI/test entry point.
+    Returns (cpu, hle, ppms)."""
+    with open(path, "rb") as f:
+        pbp = parse_pbp(f.read())
+    mem = Memory()
+    info = load_psp_elf(mem, pbp["elf"], root_dir=os.path.dirname(os.path.abspath(path)))
+    cpu = MIPS(mem)
+    cpu.trace = trace
+    cpu.start(info["entry"])
+    hle = info["hle"]
+    hle.cpu = cpu
+    cpu.hle = hle
+    cpu.r[29] = PSP_STACK_TOP - 64
+    ppms = []
+    for i in range(frames):
+        hle.buttons = input_bits
+        cpu.run_frame()
+        hle.frames += 1
+        try:
+            ppms.append(fb_to_ppm(mem, hle.fb))
+        except MemError as e:
+            if verbose:
+                print("frame %d: %s" % (i, e))
+            ppms.append(b"")
+    return cpu, hle, ppms
 
 
 # ----------------------------------------------------------------- cli ------
