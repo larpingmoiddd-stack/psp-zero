@@ -125,6 +125,8 @@ class Shell:
         self.info = None
         self.cpu = None
         self.mem = None
+        self.hle = None          # EBOOT import layer (None in demo mode)
+        self._eboot_path = None
         self.frames = 0
         self.iso_info = None  # set when an ISO is opened
         self._ppm_mode = self._probe_photo_format()
@@ -152,8 +154,8 @@ class Shell:
         root.bind("<KeyPress-minus>", lambda e: self._set_zoom(self.zoom - 1))
         root.bind("<KeyPress-f>", lambda e: self._toggle_fullscreen())
         root.bind("<KeyPress-F>", lambda e: self._toggle_fullscreen())
-        root.bind("<KeyPress-r>", lambda e: self.load_demo(self.current))
-        root.bind("<KeyPress-R>", lambda e: self.load_demo(self.current))
+        root.bind("<KeyPress-r>", lambda e: self._restart())
+        root.bind("<KeyPress-R>", lambda e: self._restart())
         root.bind("<Escape>", lambda e: self._esc())
 
         self.load_demo("starfield")
@@ -171,6 +173,21 @@ class Shell:
             bits |= KEYBITS.get(k, 0)
         return bits
 
+    def _psp_buttons(self):
+        """Shell keys -> sceCtrlButtons mask for EBOOT mode."""
+        b = 0
+        for k in self.keys:
+            b |= pz.PSP_BTN.get(KEYBITS.get(k, 0), 0)
+        if "Return" in self.keys or "KP_Enter" in self.keys:
+            b |= pz.PSP_BTN_START
+        if "Shift_L" in self.keys or "Shift_R" in self.keys:
+            b |= pz.PSP_BTN_SELECT
+        if "l" in self.keys:
+            b |= pz.PSP_BTN_L
+        if "r" in self.keys:
+            b |= pz.PSP_BTN_R
+        return b
+
     # ------------------------------------------------------------- load ----
     def load_demo(self, name):
         try:
@@ -186,6 +203,12 @@ class Shell:
         self.current = name
         self.paused = False
         self.iso_info = None
+        self.hle = None
+        self._eboot_path = None
+        if self.zoom != 1:
+            self.zoom = 4
+            self.canvas.config(width=pz.DEMO_WIDTH * 4, height=pz.DEMO_HEIGHT * 4)
+            self.photo = None
         self._fps_t0 = time.monotonic()
         self._fps_frames = 0
         self._steps0 = 0
@@ -200,12 +223,68 @@ class Shell:
     # -------------------------------------------------------------- iso ----
     def open_iso(self):
         path = filedialog.askopenfilename(
-            title="Open a PSP game image",
-            filetypes=[("PSP game images", "*.iso *.cso *.ISO *.CSO"), ("All files", "*.*")],
+            title="Open a PSP game image or EBOOT",
+            filetypes=[("PSP game images / EBOOTs", "*.iso *.cso *.pbp *.ISO *.CSO *.PBP"),
+                       ("All files", "*.*")],
         )
         if not path:
             return
-        self._load_iso(path)
+        if path.lower().endswith(".pbp"):
+            self._load_eboot(path)
+        else:
+            self._load_iso(path)
+
+    def _load_eboot(self, path):
+        """Open a real homebrew EBOOT.PBP: PBP container -> PRX ELF -> load
+        + relocations + import binding, then run it with HLE SDK services."""
+        try:
+            with open(path, "rb") as f:
+                pbp = pz.parse_pbp(f.read())
+            self.mem = pz.Memory()
+            einfo = pz.load_psp_elf(
+                self.mem, pbp["elf"],
+                root_dir=os.path.dirname(os.path.abspath(path)))
+            self.cpu = pz.MIPS(self.mem)
+            self.hle = einfo["hle"]
+            self.hle.cpu = self.cpu
+            self.cpu.hle = self.hle
+            self.cpu.start(einfo["entry"])
+            self.cpu.r[29] = pz.PSP_STACK_TOP - 64
+        except Exception as e:
+            self._status("could not load EBOOT: {}".format(e), error=True)
+            return
+        title = einfo["module"]
+        if pbp.get("sfo"):
+            try:
+                sfo = pz.parse_sfo(pbp["sfo"])
+                title = str(sfo.get("TITLE", title))
+            except Exception:
+                pass
+        self._eboot_path = path
+        self.info = {"width": pz.PSP_FW_WIDTH, "height": pz.PSP_FW_HEIGHT,
+                     "fps": 60, "name": title, "input_addr": 0}
+        self.current = title
+        self.paused = False
+        self.iso_info = (title, einfo["module"], os.path.basename(path))
+        self._fps_t0 = time.monotonic()
+        self._fps_frames = 0
+        self._steps0 = 0
+        self.frames = 0
+        self._next_tick = None
+        if self.zoom != 1:
+            self.zoom = 1
+            self.canvas.config(width=pz.PSP_FW_WIDTH, height=pz.PSP_FW_HEIGHT)
+            self.photo = None
+        note = ""
+        if self.hle.uses_ge:
+            note = "  (uses 3D GE - screen may stay blank)"
+        self.root.title("psp-zero - {}".format(title))
+        self._status(
+            "EBOOT: {}  -  {} imports bound, PRX loaded + relocated{}".format(
+                title, len(self.hle.stubs), note
+            )
+        )
+        self._pump()
 
     def _load_iso(self, path):
         try:
@@ -306,6 +385,37 @@ class Shell:
         w, h = info["width"], info["height"]
         zoom = self.zoom
         mode = self._ppm_mode
+        if self.hle is not None:
+            # EBOOT mode: the guest chooses its own framebuffer via
+            # sceDisplaySetFrameBuf - blit THAT, not the demo VRAM window
+            try:
+                ppm = pz.fb_to_ppm(self.mem, self.hle.fb, w, h, 1)
+            except pz.MemError as e:
+                self._status("framebuffer unavailable: {}".format(e), error=True)
+                return
+            data = ppm if mode == "raw" else base64.b64encode(ppm)
+            if self._small_size != (w, h):
+                self._small_size = (w, h)
+                self.small = None
+            if self.small is None:
+                self.small = tk.PhotoImage(data=data)
+            else:
+                self.small.configure(data=data)
+            disp = (w * zoom, h * zoom)
+            if self.photo is None or self._photo_size != disp:
+                self._photo_size = disp
+                self.photo = tk.PhotoImage(width=disp[0], height=disp[1])
+            if self._copy_zoom:
+                self.root.tk.call(
+                    self.photo, "copy", self.small,
+                    "-zoom", zoom, zoom, "-compositingrule", "set",
+                )
+            elif zoom == 1:
+                self.photo = self.small
+            else:
+                self.photo = self.small.zoom(zoom, zoom)
+            self.canvas.itemconfig(self.img_id, image=self.photo)
+            return
         if mode == "png":
             # last-resort path for Tk builds that reject PPM data entirely:
             # VRAM -> PPM (C-speed) -> flat-RGB PNG -> zoom like the old shell
@@ -453,6 +563,12 @@ class Shell:
             self.photo = None
             self._blit()
 
+    def _restart(self):
+        if self._eboot_path:
+            self._load_eboot(self._eboot_path)
+        else:
+            self.load_demo(self.current)
+
     def _esc(self):
         if self._full:
             self._set_full(False)
@@ -465,6 +581,42 @@ class Shell:
             self.root.after(33, self._pump)
             return
         now = time.monotonic()
+        if self.hle is not None:
+            if self.hle.parked:
+                self._blit()
+                self.root.after(33, self._pump)
+                return
+            self.hle.buttons = self._psp_buttons()
+            try:
+                self.cpu.run_frame(60_000_000)
+                self.hle.frames += 1
+            except (pz.CpuError, pz.MemError) as e:
+                self._status(
+                    "cpu halted: {}   (imports missing: {})".format(
+                        e, ", ".join(self.hle.missing[:4]) or "none"
+                    ),
+                    error=True,
+                )
+                self.cpu = None
+                self._blit()
+                return
+            self.frames += 1
+            self._fps_frames += 1
+            if now - self._fps_t0 >= 0.5:
+                fps = self._fps_frames / (now - self._fps_t0)
+                inst = (self.cpu.steps - self._steps0) / max(1, self._fps_frames)
+                self.root.title("psp-zero - {} - {:.1f} fps".format(self.info["name"], fps))
+                self._status(
+                    "EBOOT: {}   {:5.1f} fps   {:.1f}k inst/frame   {} blocks".format(
+                        self.info["name"], fps, inst / 1000.0, self.cpu.block_count
+                    )
+                )
+                self._fps_t0 = now
+                self._fps_frames = 0
+                self._steps0 = self.cpu.steps
+            self._blit()
+            self._schedule()
+            return
         if self.cpu is not None and self.info is not None:
             bits = self._input_bits()
             if self.info["input_addr"]:
