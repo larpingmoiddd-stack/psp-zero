@@ -9,13 +9,14 @@ This is not PPSSPP and does not pretend to be. It is the real foundation of an e
 | piece | status |
 |---|---|
 | windowed emulator shell | works - CPU executes machine code, writes RGB565 to VRAM at `0x04000000` (the PSP's real VRAM base), display blits at 60 fps |
-| MIPS32 CPU interpreter | works - real delay-slot semantics, ~50 instructions, `mul`, HI/LO, syscalls, traps on unknown opcodes |
-| demo ROMs (hand-assembled) | `starfield` + a **playable pong** - every instruction is genuine MIPS machine code emitted by a built-in two-pass assembler |
+| MIPS32 CPU interpreter | works - real delay-slot semantics, ~60 instructions, `mul`, `madd`/`msub`/`maddu`/`msubu`, `clz`/`clo`, `seb`/`seh`/`wsbh` (Allegrex SPECIAL2/SPECIAL3), HI/LO, syscalls, traps on unknown opcodes |
+| demo ROMs (hand-assembled) | `starfield` + a **playable pong** + a **per-pixel plasma** - every instruction is genuine MIPS machine code emitted by a built-in two-pass assembler |
 | ISO9660 reader | works - walks the filesystem inside your `.iso` game images |
 | CSO (compressed ISO) reader | works - zlib block decompression, same as the real thing |
 | PARAM.SFO parser | works - pulls title, game ID, region out of retail images (this part of a PSP image is not encrypted) |
 | PNG codec | works - pure-Python decode (icons) + encode (screenshots), including Paeth filtering |
 | game icon on the emulator screen | works - press `O`, open one of your images, the game's ICON0 renders on the display |
+| shell extras | pause, PNG screenshots, 1x-6x zoom, fullscreen, live FPS in the title bar |
 | terminal tools | `inspect`, `icon`, `sfo`, `dis`, `run` with `--trace` |
 
 ## What it will NOT do (yet)
@@ -43,14 +44,21 @@ pspzero                       the emulator window (boots into starfield)
 pspzero-cli inspect GAME.iso  what's inside your image: tree, title, game ID
 pspzero-cli icon GAME.iso     renders the game's icon in your terminal
 pspzero-cli sfo GAME.iso      full metadata dump
+pspzero-cli run demo plasma --frames 120   execute the plasma demo on the core
 pspzero-cli run demo pong --frames 300 --trace   CPU trace, instruction by instruction
 ```
 
 ### In the window
 
-- `1` starfield, `2` pong
+- `1` starfield, `2` pong, `3` plasma
 - `O` open one of your game images (`.iso` / `.cso`) - parses it and renders the game icon + title
+- `Space` pause / resume
+- `P` save a PNG screenshot of the current frame (to your Pictures folder)
+- `+` / `-` zoom the display 1x-6x
+- `F` fullscreen
+- `R` restart the current demo
 - `Esc` quit
+- live fps and instruction count in the status line, fps in the window title
 - in pong: arrows or WASD move your paddle (left side), the AI plays the right side
 
 ### Controls map (for demo ROMs)
@@ -62,7 +70,7 @@ pspzero-cli run demo pong --frames 300 --trace   CPU trace, instruction by instr
 
 ## Performance honesty
 
-The CPU core is pure Python and runs on a **block cache**: straight-line runs of machine code compile to Python closures on first execution, backward branches become internal loops, and the classic display-clear loop (`sw` / `addiu` / `addiu` / `bne`) compiles to **one C-speed slice fill** instead of thousands of Python iterations. A demo frame is ~20k instructions and costs ~0.1-0.3 ms of CPU - roughly 10-20 million instructions per second on the block cache (machine-dependent). The window paces frames against an absolute clock with catch-up (a slow stretch degrades to work-bound speed, never work-plus-a-stacked-wait), and on Windows the shell raises the OS timer resolution to 1 ms because Tcl's `after()` otherwise overshoots by up to a full ~15.6 ms clock quantum. A real retail game is still 100-1000x this workload - a C core is on the roadmap, Python is for readable learning.
+The CPU core is pure Python and runs on a **block cache**: straight-line runs of machine code compile to Python closures on first execution, backward branches become internal loops, and the classic display-clear loop (`sw` / `addiu` / `addiu` / `bne`) compiles to **one C-speed slice fill** instead of thousands of Python iterations. A demo frame is ~20k instructions and costs ~0.1-0.3 ms of CPU - roughly 10-20 million instructions per second on the block cache (machine-dependent). The plasma demo pushes it harder: ~134k instructions of real per-pixel math every frame and it still holds 60 fps in the window. The display path is all C-speed bytes work: RGB565 VRAM converts to a P6 PPM through byte translate tables + one big-int OR, re-fed into a single persistent `tk.PhotoImage` per frame (no re-alloc, no zlib inflate). The window paces frames against an absolute clock with catch-up (a slow stretch degrades to work-bound speed, never work-plus-a-stacked-wait), and on Windows the shell raises the OS timer resolution to 1 ms because Tcl's `after()` otherwise overshoots by up to a full ~15.6 ms clock quantum. A real retail game is still 100-1000x this workload - a C core is on the roadmap, Python is for readable learning.
 
 ## Roadmap (in order)
 
