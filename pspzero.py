@@ -34,6 +34,7 @@ Usage (terminal tools):
 
 import argparse
 import hashlib
+import math
 import os
 import struct
 import sys
@@ -570,6 +571,350 @@ def _s32(v):
     return v - 0x100000000 if v & 0x80000000 else v
 
 
+def _s16(v):
+    return v - 0x10000 if v & 0x8000 else v
+
+
+# ------------------------------------------------------------ vfpu utils ----
+# Float<->bits conversions and shared VFPU helpers. The vector file stores
+# every register as a raw u32 so integer lanes survive round trips exactly.
+
+def _vf32(bits):
+    try:
+        return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+    except (struct.error, OverflowError):
+        return 0.0
+
+
+def _vbits(f):
+    try:
+        return struct.unpack("<I", struct.pack("<f", f))[0]
+    except (struct.error, OverflowError):
+        return 0x7FC00000 if f != f else 0
+
+
+def _fadd(a, b):
+    return a + b
+
+
+def _fsub(a, b):
+    return a - b
+
+
+def _fmul(a, b):
+    try:
+        return a * b
+    except OverflowError:
+        return math.copysign(math.inf, a)
+
+
+def _fdiv(a, b):
+    try:
+        return a / b
+    except ZeroDivisionError:
+        if a == 0 or a != a:
+            return float("nan")
+        return math.copysign(math.inf, a) * math.copysign(1.0, b)
+
+
+def _fsum(vals):
+    return sum(vals)
+
+
+def _vfpu_size(op):
+    """1=scalar, 2=pair, 3=triple, 4=quad (bits 7 and 15)."""
+    return 1 + ((op >> 7) & 1) + ((op >> 14) & 2)
+
+
+def _vfpu_msize(op):
+    return _vfpu_size(op)
+
+
+def _vfpu_vregs(reg, size):
+    """Physical v[] indices for a vector, GetVectorRegs() convention:
+    index = mtx*4 + col + row*32 (transposed vectors run along rows)."""
+    mtx = (reg >> 2) & 7
+    col = reg & 3
+    if size == 1:
+        return [mtx * 4 + col + (((reg >> 5) & 3) * 32)]
+    row = ((reg >> 5) & 2) if size in (2, 4) else ((reg >> 6) & 1)
+    trans = (reg >> 5) & 1
+    out = []
+    for i in range(size):
+        r = (row + i) & 3
+        if trans:
+            out.append(mtx * 4 + r + col * 32)
+        else:
+            out.append(mtx * 4 + col + r * 32)
+    return out
+
+
+def _vfpu_mregs(reg, side):
+    """Physical v[] indices for a side x side matrix, row-major out."""
+    mtx = (reg >> 2) & 7
+    col = reg & 3
+    trans = (reg >> 5) & 1
+    row = ((reg >> 5) & 2) if side in (2, 4) else ((reg >> 6) & 1)
+    out = []
+    for a in range(side):
+        for b in range(side):
+            ra = (row + a) & 3
+            cb = (col + b) & 3
+            if trans:
+                out.append(mtx * 4 + ra + cb * 32)
+            else:
+                out.append(mtx * 4 + cb + ra * 32)
+    return out
+
+
+def _vfpu_prefix_st(prefix, lanes, size, invalid=0):
+    """Apply an S or T prefix to raw-bit lanes. Passthru = 0xE4."""
+    if prefix == 0xE4 or not prefix:
+        return lanes
+    n = len(lanes)
+    orig = list(lanes) + [invalid] * max(0, 4 - n)
+    out = []
+    for i in range(n):
+        swz = (prefix >> (i * 2)) & 3
+        ab = (prefix >> (8 + i)) & 1
+        const = (prefix >> (12 + i)) & 1
+        neg = (prefix >> (16 + i)) & 1
+        if const:
+            out.append(_VFPU_PFX_CONST[swz + (ab << 2)])
+        else:
+            v = orig[swz] if swz < len(orig) else invalid
+            if ab:
+                v &= 0x7FFFFFFF
+            out.append(v)
+        if neg:
+            out[-1] ^= 0x80000000
+    return out
+
+
+def _vfpu_prefix_d(prefix, lanes, size, only_mask=False):
+    """Apply the D prefix: saturation per lane (1 = 0..1, 3 = -1..1)."""
+    if not prefix:
+        return lanes
+    out = list(lanes)
+    for i in range(min(size, len(out))):
+        sat = (prefix >> (i * 2)) & 3
+        if only_mask:
+            continue
+        if sat == 1:
+            v = _vf32(out[i])
+            if v != v:
+                continue
+            out[i] = _vbits(max(0.0, min(v, 1.0)))
+        elif sat == 3:
+            v = _vf32(out[i])
+            if v != v:
+                continue
+            out[i] = _vbits(max(-1.0, min(v, 1.0)))
+    return out
+
+
+def _vfpu_rewrite(prefix, remove, swz=None, negs=None):
+    """Force-set swizzle/constant bits on an existing prefix (VFPURewrite
+    prefix semantics: 'remove' clears fields, swz replaces the 2-bit codes)."""
+    p = prefix & ~remove if remove else 0
+    if swz:
+        for i, s in enumerate(swz[:4]):
+            p = (p & ~(3 << (i * 2))) | ((s & 3) << (i * 2))
+    if negs:
+        for i, v in enumerate(negs[:4]):
+            p = (p & ~(1 << (16 + i))) | ((1 if v else 0) << (16 + i))
+    return p
+
+
+def _vfpu_last_lane_invalid(sctrl):
+    return (sctrl & 3) != 0 and (sctrl & (1 << 12)) == 0
+
+
+def _vfpu_dot_result(v):
+    """VFPU dot-family NaN/zero canonicalization."""
+    bits = _vbits(v)
+    if bits & 0x7F800000 == 0x7F800000 and bits & 0x007FFFFF:
+        return 0x7F800001
+    if bits & 0x7F800000 == 0:
+        return bits & 0xFF800000
+    return bits
+
+
+def _vfpu_minmax_key(bits):
+    """Ordering for vmin/vmax/vsrt: sign-magnitude on the bit pattern."""
+    return (bits & 0x7FFFFFFF) if not (bits & 0x80000000) else \
+        (~bits) & 0xFFFFFFFF
+
+
+def _vfpu_sincos(ang):
+    """VFPU quarter-wave sin/cos: input in pi/2 units, exact at 0/1/2/3."""
+    a = ang - math.floor(ang * 0.25) * 4.0
+    if a == 0.0:
+        return 0.0, 1.0
+    if a == 1.0:
+        return 1.0, 0.0
+    if a == 2.0:
+        return 0.0, -1.0
+    if a == 3.0:
+        return -1.0, 0.0
+    r = a * (math.pi / 2)
+    return math.sin(r), math.cos(r)
+
+
+def _vfpu_h2f_bits(h):
+    """Half-float (IEEE 754 binary16) -> float bits."""
+    h &= 0xFFFF
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 31
+    frac = h & 0x3FF
+    if exp == 0:
+        if frac == 0:
+            f = 0.0
+        else:
+            f = frac * (2.0 ** -24)
+        return _vbits(-f if sign else f)
+    if exp == 31:
+        return _vbits(float("nan")) if frac else \
+            _vbits(math.inf if not sign else -math.inf)
+    f = (1 + frac / 1024.0) * (2.0 ** (exp - 15))
+    return _vbits(-f if sign else f)
+
+
+def _vfpu_f2h_bits(f):
+    """Float -> half-float bits (nearest, ties to even)."""
+    b = _vbits(f)
+    sign = (b >> 16) & 0x8000
+    ab = b & 0x7FFFFFFF
+    exp = (ab >> 23) & 0xFF
+    frac = ab & 0x7FFFFF
+    if exp == 0xFF:
+        return sign | 0x7C00 | (1 if frac else 0)
+    if exp > 0x70 + 31:
+        return sign | 0x7C00  # overflow -> inf
+    if exp < 0x70:
+        if exp < 0x66:
+            return sign
+        # subnormal half
+        shift = 0x6E - exp
+        mant = (frac | 0x800000) >> (shift + 13) if shift < 10 else 0
+        return sign | (mant & 0x3FF)
+    e = exp - 0x70
+    m = frac >> 13
+    # round to nearest
+    rem = frac & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (m & 1)):
+        m += 1
+        if m > 0x3FF:
+            m = 0
+            e += 1
+    return sign | ((e + 1) << 10) | m
+
+
+_VFPU_PFX_CONST = (
+    0,                                        # 0.0
+    0x3F800000,                               # 1.0
+    0x40000000,                               # 2.0
+    0x3F000000,                               # 0.5
+    0x40400000,                               # 3.0
+    _vbits(1.0 / 3.0),                        # 1/3
+    0x3E800000,                               # 1/4
+    _vbits(1.0 / 6.0),                        # 1/6
+    0,                                        # -0.0
+    0xBF800000,                               # -1.0
+    0xC0000000,                               # -2.0
+    0xBF000000,                               # -0.5
+    0xC0400000,                               # -3.0
+    _vbits(-1.0 / 3.0),
+    0xBE800000,                               # -1/4
+    _vbits(-1.0 / 6.0),
+)
+
+_VFPU_CST = (
+    0.0,
+    3.402823466e38,          # float max
+    2.0 ** 0.5,
+    2.0 ** -0.5,
+    2.0 / math.sqrt(math.pi),
+    2.0 / math.pi,
+    1.0 / math.pi,
+    math.pi / 4,
+    math.pi / 2,
+    math.pi,
+    math.e,
+    1.0 / math.log(2.0),     # log2(e)
+    1.0 / math.log(10.0),    # log10(e)
+    math.log(2.0),
+    math.log(10.0),
+    2.0 * math.pi,
+    math.pi / 6,
+    math.log10(2.0),
+    math.log(10.0) / math.log(2.0),
+    3.0 ** 0.5 / 2.0,
+) + (0.0,) * 12
+
+_VFPU_V2 = {
+    16: lambda x: _vbits(_fdiv(1.0, x)),
+    17: lambda x: _vbits(_fdiv(1.0, x ** 0.5) if x >= 0 else float("nan")),
+    18: None,  # filled below (quarter-wave sin)
+    19: None,
+    20: lambda x: _vbits(2.0 ** x if x < 128 else math.inf),
+    21: lambda x: _vbits(math.log2(x) if x > 0 else float("-inf")),
+    22: lambda x: _vbits(x ** 0.5 if x >= 0 else float("nan")),
+    23: lambda x: _vbits(math.asin(max(-1.0, min(1.0, x))) / (math.pi / 2)),
+    24: lambda x: 0x80000000 | (_vbits(_fdiv(1.0, x)) & 0x7FFFFFFF),
+    26: lambda x: 0x80000000 | (_VFPU_V2[18](x) & 0x7FFFFFFF),
+    28: lambda x: _vbits(_fdiv(1.0, 2.0 ** x) if x > -128 else 0.0),
+}
+
+
+def _vfpu_sin_q(x):
+    a = x - math.floor(x * 0.25) * 4.0
+    if a == 0.0:
+        return 0.0
+    if a == 1.0:
+        return 1.0
+    if a == 2.0:
+        return 0.0
+    if a == 3.0:
+        return -1.0
+    return math.sin(a * (math.pi / 2))
+
+
+_VFPU_V2[18] = lambda x: _vbits(_vfpu_sin_q(x))
+_VFPU_V2[19] = lambda x: _vbits(math.cos(x * (math.pi / 2)))
+
+
+_VFPU_CMP = {
+    0x0: lambda a, b, na, nb, ia, ib: 0,                                    # FL
+    0x1: lambda a, b, na, nb, ia, ib: 1 if a == b else 0,                   # EQ
+    0x2: lambda a, b, na, nb, ia, ib: 1 if a < b else 0,                    # LT
+    0x3: lambda a, b, na, nb, ia, ib: 1 if a <= b else 0,                   # LE
+    0x4: lambda a, b, na, nb, ia, ib: 1,                                    # TR
+    0x5: lambda a, b, na, nb, ia, ib: 1 if a != b else 0,                   # NE
+    0x6: lambda a, b, na, nb, ia, ib: 1 if a >= b else 0,                   # GE
+    0x7: lambda a, b, na, nb, ia, ib: 1 if a > b else 0,                    # GT
+    0x8: lambda a, b, na, nb, ia, ib: 1 if a == 0 else 0,                   # EZ
+    0x9: lambda a, b, na, nb, ia, ib: 1 if na else 0,                       # EN
+    0xA: lambda a, b, na, nb, ia, ib: 1 if ia else 0,                       # EI
+    0xB: lambda a, b, na, nb, ia, ib: 1 if (na or ia) else 0,               # ES
+    0xC: lambda a, b, na, nb, ia, ib: 1 if a != 0 else 0,                   # NZ
+    0xD: lambda a, b, na, nb, ia, ib: 0 if na else 1,                       # NN
+    0xE: lambda a, b, na, nb, ia, ib: 0 if ia else 1,                       # NI
+    0xF: lambda a, b, na, nb, ia, ib: 0 if (na or ia) else 1,               # NS
+}
+
+
+# opcodes that reach the VFPU dispatcher (0x12 bc2/mfv/mtv, vector ALU,
+# loads/stores, prefixes, matrix ops). 0x1C is NOT here: it doubles as
+# MIPS32 SPECIAL2 (madd/mul/clz...), which pspzero implements natively -
+# Allegrex-only mfic/mtic/halt keep the unknown-opcode NOP path.
+_VFPU_OPCODES = frozenset((
+    0x12, 0x18, 0x19, 0x1B,
+    0x32, 0x34, 0x35, 0x36, 0x37,
+    0x3A, 0x3C, 0x3D, 0x3E,
+))
+
+
 class MIPS:
     """MIPS32 interpreter with REAL delay-slot semantics (like the PSP):
     the instruction after every branch/jump executes before the jump lands.
@@ -584,6 +929,10 @@ class MIPS:
         self.lo = 0
         self.fpr = [0] * 32     # FPU registers as raw 32-bit patterns
         self.fcsr = 0
+        # VFPU (COP2): 128 vector registers as raw 32-bit patterns + control
+        self.v = [0] * 128
+        self.vfpu_ctrl = [0xE4, 0xE4, 0, 0] + [0] * 12  # s/t prefix passthru
+        self._vrnd_state = 0x12345678
         self.pc = 0
         self.npc = 0
         self.running = True
@@ -796,8 +1145,17 @@ class MIPS:
             return self._unknown_op(word, pc, "COP0")
         if op == 17:
             return self._fpu(word, pc)
-        if op in (53, 61):  # ldc1 / sdc1: 64-bit FPU loads, rare
-            return self._fpu(word, pc)
+        if op in _VFPU_OPCODES:  # VFPU (COP2)
+            if op == 18 and rs == 8:  # bc2f/bc2t (+ likely)
+                cc = (word >> 18) & 3
+                tf = (word >> 16) & 1
+                if (self.vfpu_ctrl[3] >> cc) & 1 == tf:
+                    return (pc + 4 + (simm << 2)) & 0xFFFFFFFF
+                if (word >> 17) & 1:  # likely not taken: nullify slot
+                    self._nullify = True
+                return None
+            self._vfpu(word)
+            return None
         if op in (47, 51):  # cache / pref: hints, nothing to do
             return None
         if op == 1:  # REGIMM branches (incl. branch-likely + link forms)
@@ -1017,8 +1375,12 @@ class MIPS:
             return "line"
         if op == 16:  # COP0 mfc0/mtc0 only
             return "line" if ((word >> 21) & 31) in (0, 4) else "bad"
-        if op in (17, 53, 61, 47, 51):  # COP1 FPU / ldc1 / sdc1 / cache / pref
+        if op in (17, 47, 51):  # COP1 FPU / cache / pref
             return "line"
+        if op == 18:  # COP2: bc2 branches (rs==8) vs VFPU ops
+            return "branch" if ((word >> 21) & 31) == 8 else "vfpu"
+        if op in _VFPU_OPCODES:
+            return "vfpu"
         if op in (48, 50):  # ll / sc
             return "line"
         if op == 28:
@@ -1223,10 +1585,12 @@ class MIPS:
             if ((word >> 21) & 31) == 0 and rt:
                 out.append("R[%d] = 0" % rt)
             return
-        if op in (17, 53, 61):  # COP1 (FPU) + ldc1/sdc1 via one helper
-            out.append("cpu._fpu(%d, %d)" % (word, pc))
+        if op in _VFPU_OPCODES:  # VFPU (COP2): one interpreter call per op
+            out.append("cpu._vfpu(0x%X)" % word)
             return
-        if op in (47, 51):  # cache / pref: nothing to do
+        if op in (17, 47, 51):  # COP1 (FPU) via one helper / cache / pref
+            if op == 17:
+                out.append("cpu._fpu(%d, %d)" % (word, pc))
             return
         # --- memory ops: inline RAM/VRAM fast path, helper fallback otherwise
         addr = "R[%d]" % rs if simm == 0 else "(R[%d] + %d) & 0xFFFFFFFF" % (rs, simm)
@@ -1664,6 +2028,11 @@ class MIPS:
                 cond = ("s32(R[%d]) < 0" if rt in (0, 16, 2, 18) else "s32(R[%d]) >= 0") % rs
                 likely = rt in (2, 3, 18, 19)
                 tgt = taken
+            elif op == 18 and rs == 8:  # bc2f/bc2t (+ likely): VFPU CC branches
+                cond = "cpu._vfpu_cc(%d, %d)" % ((word >> 18) & 3,
+                                                 (word >> 16) & 1)
+                likely = ((word >> 17) & 1) != 0
+                tgt = taken
             else:  # jr / jalr (SPECIAL fn 8 / 9)
                 if fn == 9:
                     rd = (word >> 11) & 31
@@ -1821,6 +2190,12 @@ class MIPS:
         instead. Returns instructions executed."""
         if not self.running:
             return 0
+        if self.hle is not None and self.hle.sched_active:
+            self.hle.frame_done = False
+            n = self.hle.schedule(max_steps)
+            if n >= max_steps and not self.frame_done:
+                self.hle.no_vblank = True   # compute-heavy frame, cut off
+            return n
         self.frame_done = False
         if self.trace:
             n = 0
@@ -1863,6 +2238,847 @@ class MIPS:
             self.npc = (pc + 4) & 0xFFFFFFFF
             self.steps += steps
         return steps
+
+    # ============================================================== vfpu ==
+    # Allegrex VFPU (COP2), ported from the open-source references:
+    # PPSSPP Core/MIPS/InterpreterVFPU.cpp + MIPSVFPUUtils.cpp (register
+    # layout, prefix semantics, per-op behavior) and MIPSTables.cpp (opcode
+    # tables). Registers are stored as raw 32-bit patterns so the bit-level
+    # integer ops (vs2i/vi2s/vc2i/...) are exact.
+
+    def _vfpu_cc(self, cc, tf):
+        """bvf/bvt condition: bvf branches when the CC bit is CLEAR (tf=0),
+        bvt when SET (tf=1). CC bits 0-3 = lanes, 4 = any, 5 = all."""
+        bit = (self.vfpu_ctrl[3] >> cc) & 1
+        return (1 - bit) if tf == 0 else bit
+
+    def _vfpu(self, op):
+        V = self.v
+        C = self.vfpu_ctrl
+        top = op >> 26
+        if top == 0x12:  # COP2: mfv/mtv/mfc2/mtc2/cfc2/ctc2 (bc2 is a branch)
+            rs = (op >> 21) & 31
+            rt = (op >> 16) & 31
+            imm = op & 0xFF
+            if rs == 3:    # mfv: GPR <- VFPU scalar / control (mfvc when imm>=128)
+                if rt:
+                    self.r[rt] = (V[imm & 127] if imm < 128 else
+                                  C[imm - 128] & 0xFFFFFFFF)
+            elif rs == 7:  # mtv / mtvc
+                if imm < 128:
+                    V[imm] = self.r[rt] & 0xFFFFFFFF
+                elif imm < 128 + 16:
+                    C[imm - 128] = self.r[rt] & 0xFFFFFFFF
+            elif rs == 0:  # mfc2: like mfv with the 5-bit fs field
+                fs = (op >> 11) & 31
+                if rt:
+                    self.r[rt] = V[fs] & 0xFFFFFFFF
+            elif rs == 4:  # mtc2
+                fs = (op >> 11) & 31
+                V[fs] = self.r[rt] & 0xFFFFFFFF
+            elif rs == 2:  # cfc2: read control reg
+                if rt:
+                    self.r[rt] = C[(op >> 11) & 31]
+            elif rs == 6:  # ctc2
+                C[(op >> 11) & 31] = self.r[rt] & 0xFFFFFFFF
+            # rs 0x1C(halt)/19(mfic)/25(mtic) and unknown: NOP (retail hw-only)
+            return
+
+        if top == 0x37:  # prefixes + viim/vfim (subop in bits 25:23)
+            sub = (op >> 23) & 7
+            if sub <= 5:
+                data = op & 0x000FFFFF
+                which = sub >> 1  # 0=s,1=t,2=d
+                if which == 2:
+                    data &= 0x00000FFF
+                C[which] = data
+                return
+            vt = ((op >> 16) & 31) | ((op & 1) << 5)
+            if sub == 6:   # viim.s
+                val = _vbits(float(_s16(op & 0xFFFF)))
+            else:          # vfim.s: half-float pair -> float
+                val = _vfpu_h2f_bits(op & 0xFFFF)
+            regs = _vfpu_vregs(vt, 1)
+            self._vfpu_write1(regs, val)
+            C[0] = C[1] = 0xE4
+            C[2] = 0
+            return
+
+        if top == 0x34:  # 2-op / conversions / misc (rs selects the table)
+            rs = (op >> 21) & 31
+            if rs == 0:      # VFPU4: vmov..vrexp2 (optype bits 20:16)
+                self._vfpu_v2op(op, (op >> 16) & 31)
+                return
+            if rs == 1:      # VFPU7: rnds/rndi/rndf/h2f/f2h/byte/color convs
+                self._vfpu_conv(op, (op >> 16) & 31)
+                return
+            if rs == 2:      # VFPU9: vsrt/vbfy/vocp/vfad/vavg/vsgn/vmfvc/vmtvc
+                self._vfpu_misc9(op, (op >> 16) & 31)
+                return
+            idx = (op >> 21) & 31  # VFPU4Jump: vcst/vf2in../vi2f/vcmov/vwbn
+            if idx == 3:     # vcst
+                c = _VFPU_CST[(op >> 16) & 31]
+                regs = _vfpu_vregs(op & 0x7F, _vfpu_size(op))
+                self._vfpu_write1(regs, _vbits(c) if regs is regs else 0)
+                return
+            if idx in (9, 10, 11, 12):   # vf2in/iz/iu/id
+                self._vfpu_f2i(op, idx - 9)
+                return
+            if idx == 13:    # vi2f
+                self._vfpu_i2f(op)
+                return
+            if idx == 14:    # vcmov
+                self._vfpu_vcmov(op)
+                return
+            # vwbn (17-24): rare exponent rewrite - run as vmov (retail-safe)
+            self._vfpu_v2op(op, 0)
+            return
+
+        if top == 0x3C:  # matrix ops (vmmul/vtfm/vmscl/vcrsp/vqmul/vrot/init)
+            self._vfpu_matrix(op)
+            return
+
+        if top in (0x32, 0x36):  # lv.s / lv.q
+            self._vfpu_lv(op)
+            return
+        if top == 0x35:          # lvl.q / lvr.q
+            self._vfpu_lvlvr(op)
+            return
+        if top in (0x3A, 0x3E):  # sv.s / sv.q
+            self._vfpu_sv(op)
+            return
+        if top == 0x3D:          # svl.q / svr.q
+            self._vfpu_svlvr(op)
+            return
+
+        if top in (0x18, 0x19, 0x1B):  # vadd/vsub/vsbn/vdiv, vmul family, vcmp
+            self._vfpu_alu(op)
+            return
+
+        # 0x1C special2 (halt / mfic / mtic): hardware-only, run as NOP.
+
+    def _vfpu_read(self, size, reg):
+        """Read a VFPU vector -> list of raw 32-bit patterns."""
+        V = self.v
+        mtx = (reg >> 2) & 7
+        col = reg & 3
+        trans = (reg >> 5) & 1
+        if size == 1:
+            return [V[mtx * 4 + col + (((reg >> 5) & 3) * 32)]]
+        regs = _vfpu_vregs(reg, size)
+        return [V[i] for i in regs]
+
+    def _vfpu_write1(self, regs, val):
+        """Write one lane honoring the D-prefix mask."""
+        dp = self.vfpu_ctrl[2]
+        mask = (dp >> 8) if dp else 0xF
+        V = self.v
+        for i, r in enumerate(regs):
+            if (mask >> i) & 1:
+                V[r] = val & 0xFFFFFFFF
+
+    def _vfpu_write(self, size, reg, lanes, respect_mask=True):
+        dp = self.vfpu_ctrl[2]
+        mask = ((dp >> 8) & 0xF) if (dp and respect_mask) else 0xF
+        V = self.v
+        regs = _vfpu_vregs(reg, size)
+        for i, r in enumerate(regs):
+            if i < len(lanes) and ((mask >> i) & 1):
+                V[r] = lanes[i] & 0xFFFFFFFF
+
+    def _vfpu_apply_s(self, lanes, size, invalid=_vbits(0.0)):
+        return _vfpu_prefix_st(self.vfpu_ctrl[0], lanes, size, invalid)
+
+    def _vfpu_apply_t(self, lanes, size, invalid=_vbits(0.0)):
+        return _vfpu_prefix_st(self.vfpu_ctrl[1], lanes, size, invalid)
+
+    def _vfpu_apply_d(self, lanes, size, only_mask=False):
+        return _vfpu_prefix_d(self.vfpu_ctrl[2], lanes, size, only_mask)
+
+    def _vfpu_eat(self):
+        self.vfpu_ctrl[0] = 0xE4
+        self.vfpu_ctrl[1] = 0xE4
+        self.vfpu_ctrl[2] = 0
+
+    def _vfpu_lanes(self, size, reg):
+        return _vfpu_prefix_st(self.vfpu_ctrl[0], self._vfpu_read(size, reg),
+                               size)
+
+    def _vfpu_alu(self, op):
+        top = op >> 26
+        sub = (op >> 23) & 7
+        sz = _vfpu_size(op)
+        vd, vs, vt = op & 0x7F, (op >> 8) & 0x7F, (op >> 16) & 0x7F
+        C = self.vfpu_ctrl
+        if top == 0x18:
+            if sub == 2:  # vsbn: rewrite exponent (2-op)
+                s = self._vfpu_apply_s(self._vfpu_read(sz, vs), sz)
+                t = _vfpu_prefix_st(C[1], self._vfpu_read(sz, vt), sz)
+                exp = (127 + _s32(t[0])) & 0xFF
+                d0 = (s[0] & ~0x7F800000) | (exp << 23)
+                prev = s[0] & 0x7F800000
+                lanes = [d0 if prev not in (0, 0x7F800000) else s[0]]
+                lanes += s[1:]
+                self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+                self._vfpu_eat()
+                return
+            fn = {0: _fadd, 1: _fsub, 7: _fdiv}.get(sub)
+            if fn is None:
+                self._vfpu_eat()
+                return
+            s = self._vfpu_lanes(sz, vs)
+            t = _vfpu_prefix_st(C[1], self._vfpu_read(sz, vt), sz)
+            lanes = [_vbits(fn(_vf32(s[i]), _vf32(t[i]))) for i in range(sz)]
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if top == 0x19:
+            s = self._vfpu_read(sz, vs)
+            s = self._vfpu_apply_s(s, sz)
+            t = self._vfpu_read(sz, vt)
+            t = self._vfpu_apply_t(t, sz)
+            if sub == 0:    # vmul
+                lanes = [_vbits(_fmul(_vf32(s[i]), _vf32(t[i]))) for i in range(sz)]
+                self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            elif sub == 1:  # vdot
+                v = _fsum([_fmul(_vf32(s[i]), _vf32(t[i])) for i in range(sz)])
+                self._vfpu_write(1, vd, [_vfpu_dot_result(v)])
+                self._vfpu_apply_d([_vfpu_dot_result(v)], 1)
+            elif sub == 2:  # vscl (T comes from lane (vt>>5)&3)
+                tlane = (vt >> 5) & 3
+                ts = [t[tlane] if i == tlane else t[0] for i in range(4)]
+                ts = _vfpu_prefix_st(C[1], ts, 4)
+                lanes = [_vbits(_fmul(_vf32(s[i]), _vf32(ts[i]))) for i in range(sz)]
+                self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            elif sub == 4:  # vhdp: dot with 1.0 forced on the last S lane
+                t4 = (self._vfpu_read(sz, vt) + [0, 0, 0, 0])[:4]
+                t4 = self._vfpu_apply_t(t4, 4)
+                s4 = (self._vfpu_read(sz, vs) + [0, 0, 0, 0])[:4]
+                s4[sz - 1] = _vbits(1.0)
+                v = _fsum([_fmul(_vf32(s4[i]), _vf32(t4[i])) for i in range(4)])
+                self._vfpu_write(1, vd, [_vfpu_dot_result(v)])
+            elif sub == 5:  # vcrs: half cross (forced swizzles)
+                s2 = _vfpu_prefix_st(_vfpu_rewrite(C[0], 0x3FFFFFFF, [1, 2, 0, 0]),
+                                     self._vfpu_read(sz, vs), sz)
+                t2 = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0x3FFFFFFF, [2, 0, 1, 0]),
+                                     self._vfpu_read(sz, vt), sz)
+                lanes = [_vbits(_fmul(_vf32(s2[i]), _vf32(t2[i]))) for i in range(sz)]
+                self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            elif sub == 6:  # vdet: 2x2 determinant
+                s2 = self._vfpu_apply_s(self._vfpu_read(4, vs), 4)
+                t2 = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0xFFFFFF3F, [1, 0, 0, 0]),
+                                     self._vfpu_read(sz, vt), sz)
+                v = _fsum([_fmul(_vf32(s2[0]), _vf32(t2[0])),
+                           _fmul(-_vf32(s2[1]), _vf32(t2[1]))])
+                self._vfpu_write(1, vd, [_vfpu_dot_result(v)])
+            else:
+                self._vfpu_eat()
+                return
+            self._vfpu_eat()
+            return
+        # 0x1B: compares / min / max / select
+        if sub == 0:    # vcmp
+            cond = op & 15
+            s = self._vfpu_lanes(sz, vs)
+            t = _vfpu_prefix_st(C[1], self._vfpu_read(sz, vt), sz)
+            cc = 0
+            orv = 0
+            andv = 1
+            aff = (1 << 4) | (1 << 5)
+            for i in range(sz):
+                a, b = _vf32(s[i]), _vf32(t[i])
+                na, nb = math.isnan(a), math.isnan(b)
+                ia, ib = math.isinf(a), math.isinf(b)
+                c = _VFPU_CMP[cond](a, b, na, nb, ia, ib)
+                cc |= c << i
+                orv |= c
+                andv &= c
+                aff |= 1 << i
+            C[3] = (C[3] & ~aff) | ((cc | (orv << 4) | (andv << 5)) & aff)
+            self._vfpu_eat()
+            return
+        s = self._vfpu_lanes(sz, vs)
+        t = _vfpu_prefix_st(C[1], self._vfpu_read(sz, vt), sz)
+        if sub in (6, 7):  # vsge / vslt
+            pick = (lambda a, b: a >= b) if sub == 6 else (lambda a, b: a < b)
+            lanes = [0 if (math.isnan(_vf32(s[i])) or math.isnan(_vf32(t[i])))
+                     else _vbits(1.0 if pick(_vf32(s[i]), _vf32(t[i])) else 0.0)
+                     for i in range(sz)]
+        elif sub == 5:     # vscmp
+            lanes = []
+            for i in range(sz):
+                a, b = _vf32(s[i]), _vf32(t[i])
+                if math.isnan(a - b):
+                    sm = s[i] & 0x7FFFFFFF
+                    tm = t[i] & 0x7FFFFFFF
+                    sb = -(sm if s[i] & 0x80000000 else -sm) - \
+                         (-(tm if t[i] & 0x80000000 else -tm))
+                    lanes.append(_vbits(1.0 if 0 < sb else (-1.0 if sb < 0 else 0.0)))
+                else:
+                    lanes.append(_vbits(1.0 if a > b else (-1.0 if a < b else 0.0)))
+        else:              # vmin / vmax
+            big = sub == 3
+            lanes = []
+            for i in range(sz):
+                su, tu = s[i], t[i]
+                sk = _vfpu_minmax_key(su)
+                tk = _vfpu_minmax_key(tu)
+                lanes.append(su if (sk > tk if big else sk < tk) else tu)
+        self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+        self._vfpu_eat()
+
+    def _vfpu_v2op(self, op, kind):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        C = self.vfpu_ctrl
+        n = sz
+        if kind in (16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28):
+            # 1-lane semantics: prefix applies to the last lane as single
+            s = self._vfpu_read(sz, vs)
+            last = _vfpu_prefix_st(C[0], [s[n - 1]], 1, _vbits(0.0))[0]
+            lanes = [_VFPU_V2[kind](_vf32(last)) for _ in range(n)]
+            if _vfpu_last_lane_invalid(C[0]):
+                lanes[n - 1] = 0
+            # D prefix applies to the last lane only
+            lastmask = (C[2] & 0x100) << (n - 1)
+            lastsat = (C[2] & 3) << (n + n - 2)
+            C[2] = lastmask | lastsat
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        s = self._vfpu_lanes(sz, vs)
+        if kind in (4, 5, 6, 7, 3):  # sat0/sat1/zero/one/identity builtins
+            if kind == 6:
+                s = [0] * n
+            elif kind == 7:
+                s = [_vbits(1.0)] * n
+            elif kind == 3:  # vidt: 1 on lane (vd & 3) for quads/triples
+                off = vd & (3 if sz >= 3 else 1)
+                s = [_vbits(1.0 if i == off else 0.0) for i in range(n)]
+        lanes = []
+        for i in range(n):
+            x = s[i]
+            if kind == 0 or kind == 1 or kind == 2:   # vmov/vabs/vneg (prefix did it)
+                lanes.append(x)
+            elif kind == 4:   # vsat0
+                v = _vf32(x)
+                if math.isnan(v):
+                    lanes.append(x)
+                elif v <= 0:
+                    lanes.append(0)
+                else:
+                    lanes.append(_vbits(min(v, 1.0)))
+            elif kind == 5:   # vsat1
+                v = _vf32(x)
+                if math.isnan(v):
+                    lanes.append(x)
+                else:
+                    lanes.append(_vbits(max(-1.0, min(v, 1.0))))
+            else:
+                lanes.append(x)
+        self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+        self._vfpu_eat()
+
+    def _vfpu_conv(self, op, kind):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        C = self.vfpu_ctrl
+        if kind == 0:      # vrnds: seed
+            s = _vfpu_prefix_st(C[0], self._vfpu_read(1, vs), 1)
+            self._vrnd_state = _s32(s[0]) & 0xFFFFFFFF
+            self._vfpu_eat()
+            return
+        if kind in (1, 2, 3):  # vrndi/vrndf1/vrndf2
+            lanes = []
+            for _ in range(sz):
+                r = self._vfpu_rand32()
+                if kind == 1:
+                    lanes.append(r)
+                else:
+                    lanes.append((0x3F800000 if kind == 2 else 0x40000000) |
+                                 (r & 0x007FFFFF))
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind == 18:     # vf2h: two halves per lane out
+            s = _vfpu_prefix_st(C[0], self._vfpu_read(sz, vs), sz)
+            if sz <= 2:
+                lanes = [_vfpu_f2h_bits(_vf32(s[0])) |
+                         (_vfpu_f2h_bits(_vf32(s[1])) << 16)]
+                out_size = 1
+            else:
+                lanes = [_vfpu_f2h_bits(_vf32(s[0])) |
+                         (_vfpu_f2h_bits(_vf32(s[1])) << 16),
+                         _vfpu_f2h_bits(_vf32(s[2])) |
+                         (_vfpu_f2h_bits(_vf32(s[3])) << 16)]
+                out_size = 2
+            self._vfpu_write(out_size, vd, self._vfpu_apply_d(lanes, out_size))
+            self._vfpu_eat()
+            return
+        if kind == 19:     # vh2f
+            s = _vfpu_prefix_st(C[0], self._vfpu_read(sz, vs), sz)
+            if sz == 1:
+                lanes = [_vfpu_h2f_bits(s[0] & 0xFFFF),
+                         _vfpu_h2f_bits(s[0] >> 16)]
+                out_size = 2
+            else:
+                lanes = [_vfpu_h2f_bits(s[0] & 0xFFFF),
+                         _vfpu_h2f_bits(s[0] >> 16),
+                         _vfpu_h2f_bits(s[1] & 0xFFFF),
+                         _vfpu_h2f_bits(s[1] >> 16)]
+                out_size = 4
+            self._vfpu_write(out_size, vd, self._vfpu_apply_d(lanes, out_size))
+            self._vfpu_eat()
+            return
+        if kind == 22:     # vsbz: scale by zero (extract mantissa)
+            s = _vfpu_lanes(sz, vs)
+            x = s[0]
+            if math.isnan(_vf32(x)) or (x & 0x7F800000) == 0:
+                lanes = [x] + s[1:]
+            else:
+                lanes = [(127 << 23) | (x & 0x007FFFFF)] + s[1:]
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind == 23:     # vlgb: exponent extract
+            s = _vfpu_lanes(sz, vs)
+            x = s[0]
+            exp = (x & 0x7F800000) >> 23
+            if exp == 0xFF:
+                lanes = [x] + s[1:]
+            elif exp == 0:
+                lanes = [_vbits(float("-inf"))] + s[1:]
+            else:
+                lanes = [_vbits(float(exp - 127))] + s[1:]
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind in (24, 25, 26, 27):   # vuc2i/vc2i/vus2i/vs2i -> pair-expand
+            s = _vfpu_prefix_st(C[0], self._vfpu_read(sz, vs), sz)
+            lanes = []
+            if kind == 24:
+                value = s[0]
+                for i in range(4):
+                    lanes.append((((value & 0xFF) * 0x01010101) & 0xFFFFFFFF) >> 1)
+                    value >>= 8
+            elif kind == 25:
+                value = s[0]
+                lanes = [((value & 0xFF) << 24) & 0xFFFFFFFF,
+                         ((value & 0xFF00) << 16) & 0xFFFFFFFF,
+                         ((value & 0xFF0000) << 8) & 0xFFFFFFFF,
+                         (value & 0xFF000000)]
+            else:
+                for i in range(sz):
+                    value = s[i]
+                    lo = (value & 0xFFFF) << (15 if kind == 26 else 16)
+                    hi = ((value & 0xFFFF0000) >> 1) if kind == 26 else \
+                         (value & 0xFFFF0000)
+                    lanes.append(lo & 0xFFFFFFFF)
+                    lanes.append(hi & 0xFFFFFFFF)
+                if sz == 1:
+                    lanes = lanes[:2]
+            oz = 4 if kind in (24, 25) or sz == 1 else (4 if sz >= 2 else 2)
+            self._vfpu_write(oz, vd, self._vfpu_apply_d(lanes, oz))
+            self._vfpu_eat()
+            return
+        if kind in (28, 29, 30, 31):   # vi2uc/vi2c/vi2us/vi2s -> pair-collapse
+            s = _vfpu_prefix_st(C[0], self._vfpu_read(sz, vs), sz)
+            s4 = (s + [0, 0, 0, 0])[:4]
+            lanes = []
+            if kind == 28:
+                acc = 0
+                for i in range(4):
+                    v = max(_s32(s4[i]), 0)
+                    acc |= ((v >> 23) & 0xFF) << (i * 8)
+                lanes = [acc]
+                oz = 1
+            elif kind == 29:
+                acc = 0
+                for i in range(4):
+                    acc |= (((s4[i] >> 24) & 0xFF) << (i * 8))
+                lanes = [acc]
+                oz = 1
+            else:
+                sh = 15 if kind == 30 else 16
+                elems = (sz + 1) // 2
+                for i in range(elems):
+                    low = max(_s32(s4[i * 2]), 0) >> sh if kind == 30 \
+                        else _s32(s4[i * 2]) >> 16
+                    high = max(_s32(s4[i * 2 + 1]), 0) >> sh if kind == 30 \
+                        else _s32(s4[i * 2 + 1]) >> 16
+                    lanes.append((low & 0xFFFF) | ((high & 0xFFFF) << 16))
+                oz = 2 if sz >= 3 else 1
+            self._vfpu_write(oz, vd, self._vfpu_apply_d(lanes, oz))
+            self._vfpu_eat()
+            return
+        self._vfpu_eat()
+
+    def _vfpu_rand32(self):
+        x = self._vrnd_state
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        self._vrnd_state = x & 0xFFFFFFFF
+        return x & 0xFFFFFFFF
+
+    def _vfpu_misc9(self, op, kind):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        C = self.vfpu_ctrl
+        if kind == 16:     # vmfvc: VI(vd) <- ctrl[imm7]
+            imm = (op >> 8) & 0x7F
+            self._vfpu_write(1, vd, [C[imm] if imm < 16 else 0])
+            return
+        if kind == 17:     # vmtvc: ctrl[imm7] <- VI(vs)
+            imm = op & 0x7F
+            if imm < 16:
+                C[imm] = self._vfpu_read(1, vs)[0] & 0xFFFFFFFF
+            return
+        s = self._vfpu_lanes(sz, vs)
+        if kind in (4, 5):  # vocp / vsocp: 1 + (-x)
+            lanes = []
+            for i in range(sz):
+                v = -_vf32(s[i])
+                if math.isnan(v):
+                    v = abs(v)
+                lanes.append(_vbits(1.0 + v))
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind == 6:       # vfad: horizontal add
+            t = [_vbits(1.0)] * 4
+            t = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0xFFFFFF, [0, 0, 0, 0]), t, 4)
+            s4 = (s + [0, 0, 0, 0])[:4]
+            v = _fsum([_fmul(_vf32(s4[i]), _vf32(t[i])) for i in range(sz)])
+            self._vfpu_write(1, vd, [_vfpu_dot_result(v)])
+            self._vfpu_eat()
+            return
+        if kind == 7:       # vavg: horizontal average
+            tc = {1: 0.0, 2: 0.5, 3: 1.0 / 3.0, 4: 1.0 / 4.0}[sz]
+            t = [_vbits(tc)] * 4
+            t = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0xFF1FFFFF, [0, 0, 0, 0]), t, 4)
+            s4 = (s + [0, 0, 0, 0])[:4]
+            v = _fsum([_fmul(_vf32(s4[i]), _vf32(t[i])) for i in range(sz)])
+            self._vfpu_write(1, vd, [_vfpu_dot_result(v)])
+            self._vfpu_eat()
+            return
+        if kind == 10:      # vsgn
+            lanes = []
+            for i in range(sz):
+                v = _vf32(s[i])
+                lanes.append(_vbits(1.0 if v > 0 else (-1.0 if v < 0 else 0.0)))
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind in (2, 3):  # vbfy1 / vbfy2: butterfly (forced swizzle + negates)
+            t = _vfpu_prefix_st(
+                _vfpu_rewrite(C[1], 0xFFFFFF, [1, 0, 3, 2] if kind == 2 else [2, 3, 0, 1]),
+                self._vfpu_read(sz, vs), sz)
+            negs = [0, 1, 0, 1] if kind == 2 else [0, 0, 1, 1]
+            s2 = _vfpu_prefix_st(
+                _vfpu_rewrite(C[0], 0, None, negs),
+                self._vfpu_read(sz, vs), sz)
+            lanes = [_vbits(_fadd(_vf32(s2[i]), _vf32(t[i]))) for i in range(sz)]
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        if kind in (0, 1, 8, 9):  # vsrt1-4: pair sorts (min/max halves)
+            swz = {0: [1, 0, 3, 2], 1: [3, 2, 1, 0],
+                   8: [2, 3, 0, 1], 9: [0, 1, 2, 3]}[kind]
+            t = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0, swz),
+                                self._vfpu_read(sz, vs), sz)
+            lanes = []
+            for a, b in ((0, 1), (2, 3)):
+                lo = t[a] if _vfpu_minmax_key(t[a]) < _vfpu_minmax_key(s[a]) else s[a]
+                hi = s[b] if _vfpu_minmax_key(s[b]) > _vfpu_minmax_key(t[b]) else t[b]
+                lanes += [lo, hi]
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+            self._vfpu_eat()
+            return
+        # vt4444/vt5551/vt5650 color conversions: run as vmov (rare)
+        self._vfpu_v2op(op, 0)
+
+    def _vfpu_f2i(self, op, mode):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        mult = float(1 << ((op >> 16) & 31))
+        s = self._vfpu_lanes(sz, vs)
+        lanes = []
+        for i in range(sz):
+            a = _vf32(s[i])
+            if math.isnan(a):
+                lanes.append(0x7FFFFFFF)
+                continue
+            sv = a * mult
+            if sv > 0x7FFFFFFF:
+                lanes.append(0x7FFFFFFF)
+            elif sv <= -0x80000000:
+                lanes.append(0x80000000)
+            else:
+                if mode == 0:    # n: round-half-up
+                    lanes.append(int(math.floor(sv + 0.5)) & 0xFFFFFFFF)
+                elif mode == 1:  # z: truncate toward zero
+                    lanes.append(int(sv) & 0xFFFFFFFF)
+                elif mode == 2:  # u: ceil
+                    lanes.append(int(math.ceil(sv)) & 0xFFFFFFFF)
+                else:            # d: floor
+                    lanes.append(int(math.floor(sv)) & 0xFFFFFFFF)
+        self._vfpu_write(sz, vd, lanes)
+        self._vfpu_eat()
+
+    def _vfpu_i2f(self, op):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        mult = 1.0 / float(1 << ((op >> 16) & 31))
+        s = self._vfpu_lanes(sz, vs)
+        lanes = [_vbits(_fmul(float(_s32(s[i])), mult)) for i in range(sz)]
+        self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+        self._vfpu_eat()
+
+    def _vfpu_vcmov(self, op):
+        sz = _vfpu_size(op)
+        vd, vs = op & 0x7F, (op >> 8) & 0x7F
+        tf = (op >> 19) & 1
+        imm3 = (op >> 16) & 7
+        s = self._vfpu_lanes(sz, vs)
+        d = _vfpu_prefix_st(self.vfpu_ctrl[1], self._vfpu_read(sz, vd), sz)
+        cc = self.vfpu_ctrl[3]
+        if imm3 == 6:
+            lanes = [s[i] if ((cc >> i) & 1) != tf else d[i] for i in range(sz)]
+        else:
+            if ((cc >> imm3) & 1) != tf:
+                lanes = s
+            else:
+                lanes = d
+        self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes, sz))
+        self._vfpu_eat()
+
+    def _vfpu_lv(self, op):
+        sz = 1 if (op >> 26) == 0x32 else 4
+        vt = ((op >> 16) & 31) | ((op & 3) << 5) if sz == 1 else \
+            ((op >> 16) & 31) | ((op & 1) << 5)
+        rs = (op >> 21) & 31
+        imm = _s16(op & 0xFFFC)
+        addr = (self.r[rs] + imm) & 0xFFFFFFFF
+        m = self.m
+        lanes = []
+        for i in range(sz):
+            a = (addr + 4 * i) & 0xFFFFFFFF
+            lanes.append(m.r32(a) if a + 4 <= len(m.ram) else
+                         (m.vram32(a & 0x01FFFFFF)
+                          if 0x04000000 <= a < 0x04400000 else 0))
+        self._vfpu_write(sz, vt, lanes, respect_mask=False)
+        return
+
+    def _vfpu_lvlvr(self, op):
+        vt = ((op >> 16) & 31) | ((op & 1) << 5)
+        rs = (op >> 21) & 31
+        imm = _s16(op & 0xFFFC)
+        addr = (self.r[rs] + imm) & 0xFFFFFFFF
+        m = self.m
+        lanes = self._vfpu_read(4, vt)
+        off = (addr >> 2) & 3
+        for i in range(off + 1):
+            a = (addr - 4 * i) & 0xFFFFFFFF
+            lanes[3 - i] = m.r32(a) if a + 4 <= len(m.ram) else 0
+        self._vfpu_write(4, vt, lanes, respect_mask=False)
+
+    def _vfpu_sv(self, op):
+        sz = 1 if (op >> 26) == 0x3A else 4
+        vt = ((op >> 16) & 31) | ((op & 3) << 5) if sz == 1 else \
+            ((op >> 16) & 31) | ((op & 1) << 5)
+        rs = (op >> 21) & 31
+        imm = _s16(op & 0xFFFC)
+        addr = (self.r[rs] + imm) & 0xFFFFFFFF
+        m = self.m
+        lanes = self._vfpu_read(sz, vt)
+        for i in range(sz):
+            a = (addr + 4 * i) & 0xFFFFFFFF
+            if a + 4 <= len(m.ram):
+                m.ram[a:a + 4] = struct.pack("<I", lanes[i] & 0xFFFFFFFF)
+            elif 0x04000000 <= a < 0x04400000:
+                vo = a & 0x01FFFFFF
+                if vo + 4 <= len(m.vram):
+                    m.vram[vo:vo + 4] = struct.pack("<I", lanes[i] & 0xFFFFFFFF)
+
+    def _vfpu_svlvr(self, op):
+        vt = ((op >> 16) & 31) | ((op & 1) << 5)
+        rs = (op >> 21) & 31
+        imm = _s16(op & 0xFFFC)
+        addr = (self.r[rs] + imm) & 0xFFFFFFFF
+        m = self.m
+        lanes = self._vfpu_read(4, vt)
+        off = (addr >> 2) & 3
+        rng = range(off + 1) if (op & 2) == 0 else range(4 - off)
+        for i in rng:
+            a = ((addr - 4 * i) if (op & 2) == 0 else (addr + 4 * i)) & 0xFFFFFFFF
+            lane = lanes[3 - i] if (op & 2) == 0 else lanes[i]
+            if a + 4 <= len(m.ram):
+                m.ram[a:a + 4] = struct.pack("<I", lane & 0xFFFFFFFF)
+            elif 0x04000000 <= a < 0x04400000:
+                vo = a & 0x01FFFFFF
+                if vo + 4 <= len(m.vram):
+                    m.vram[vo:vo + 4] = struct.pack("<I", lane & 0xFFFFFFFF)
+
+    def _vfpu_matrix(self, op):
+        top = op >> 26
+        rs = (op >> 21) & 31
+        C = self.vfpu_ctrl
+        vd, vs, vt = op & 0x7F, (op >> 8) & 0x7F, (op >> 16) & 0x7F
+        if top == 0x3C and rs == 0b11100:  # matrix init / vmmov
+            kind = (op >> 16) & 15
+            msz = _vfpu_msize(op)
+            side = msz
+            dregs = _vfpu_mregs(vd, msz)
+            sregs = _vfpu_mregs(vs, msz)
+            V = self.v
+            if kind == 0:   # vmmov
+                lanes = [V[i] for i in sregs]
+                off = (side - 1) * 4
+                last = _vfpu_prefix_st(C[0], lanes[off:off + 4], 4)
+                lanes[off:off + 4] = _vfpu_prefix_d(C[2], last, 4)
+                for i, r in enumerate(dregs):
+                    V[r] = lanes[i] & 0xFFFFFFFF
+            else:
+                for i, r in enumerate(dregs):
+                    row = i // 4
+                    colx = i % 4
+                    if kind == 3:    # vmidt
+                        V[r] = _vbits(1.0 if row == colx else 0.0)
+                    elif kind == 6:  # vmzero
+                        V[r] = 0
+                    else:            # vmone
+                        V[r] = _vbits(1.0)
+            self._vfpu_eat()
+            return
+        msz = _vfpu_msize(op)
+        side = msz
+        if rs <= 3:      # vmmul
+            s = [self.v[i] for i in _vfpu_mregs(vs, msz)]
+            t = [self.v[i] for i in _vfpu_mregs(vt, msz)]
+            d = [0] * (side * side)
+            for a in range(side):
+                for b in range(side):
+                    if a == side - 1 and b == side - 1:
+                        srow = _vfpu_prefix_st(C[0], s[b * 4:b * 4 + 4], 4)
+                        trow = _vfpu_prefix_st(C[1], t[a * 4:a * 4 + 4], 4)
+                    else:
+                        srow = s[b * 4:b * 4 + 4]
+                        trow = t[a * 4:a * 4 + 4]
+                    d[a * 4 + b] = _vfpu_dot_result(
+                        _fsum([_fmul(_vf32(srow[i]), _vf32(trow[i]))
+                               for i in range(4)]))
+            lastmask = (C[2] & 0x100) << (side - 1)
+            lastsat = (C[2] & 3) << (side + side - 2)
+            C[2] = lastmask | lastsat
+            dregs = _vfpu_mregs(vd, msz)
+            V = self.v
+            for i, r in enumerate(dregs):
+                V[r] = d[i] & 0xFFFFFFFF
+            self._vfpu_eat()
+            return
+        if 4 <= rs <= 15:  # vtfm2/3/4 (rs 4-7 -> 2x3? no: ins = 1/2/3 rows)
+            ins = 1 + ((rs - 4) >> 2) if rs >= 4 else 1
+            sz = ins
+            t = self._vfpu_read(sz, vt)
+            t2 = []
+            for i in range(4):
+                if i < sz:
+                    t2.append(t[i])
+                elif i == ins:
+                    t2.append(_vbits(1.0))
+                else:
+                    t2.append(0)
+            m = [self.v[i] for i in _vfpu_mregs(vs, ins + 1)]  # (ins+1)^2 matrix
+            lanes = []
+            for i in range(ins):
+                v = _fsum([_fmul(_vf32(m[i * 4 + k]), _vf32(t2[k]))
+                           for k in range(4)])
+                lanes.append(_vfpu_dot_result(v))
+            # final row: S/T prefixes apply; T lanes >= n are forced to the
+            # 0.0 constant (PPSSPP Int_Vtfm tprefixRemove/Add semantics)
+            srow = _vfpu_prefix_st(C[0], m[ins * 4:ins * 4 + 4], 4)
+            n = ins + 1
+            tpfx = C[1]
+            for i in range(n, 4):
+                tpfx &= ~(3 << (i * 2))       # swizzle -> 0 (constant 0.0)
+                tpfx |= (1 << (12 + i))       # constant bit
+            tw = _vfpu_prefix_st(tpfx, self._vfpu_read(4, vt), 4)
+            lanes.append(_vfpu_dot_result(
+                _fsum([_fmul(_vf32(srow[k]), _vf32(tw[k])) for k in range(4)])))
+            # D prefix applies to the last lane only
+            lastmask = (C[2] & 0x100) << ins
+            lastsat = (C[2] & 3) << (ins + ins)
+            C[2] = lastmask | lastsat
+            self._vfpu_write(ins + 1, vd, self._vfpu_apply_d(lanes, ins + 1))
+            self._vfpu_eat()
+            return
+        if 16 <= rs <= 19:  # vmscl
+            m = [self.v[i] for i in _vfpu_mregs(vs, msz)]
+            tv = self._vfpu_read(1, vt)
+            tlane = (vt >> 5) & 3
+            t = [tv[0]] * 4
+            t = _vfpu_prefix_st(_vfpu_rewrite(C[1], 0xFFFFFF, [tlane] * 4),
+                                [tv[tlane]] * 4, 4)
+            d = [_vbits(_fmul(_vf32(m[a * 4 + b]), _vf32(t[b % 4])))
+                 for a in range(side) for b in range(side)]
+            dregs = _vfpu_mregs(vd, msz)
+            V = self.v
+            for i, r in enumerate(dregs):
+                V[r] = d[i] & 0xFFFFFFFF
+            self._vfpu_eat()
+            return
+        if 20 <= rs <= 23:  # vcrsp.t / vqmul.q
+            sz = 3 if msz == 3 else (4 if msz == 4 else 2)
+            s = self._vfpu_read(sz, vs)
+            t = self._vfpu_read(sz, vt)
+            lanes = [0] * 4
+            if sz == 3:    # vcrsp.t: cross product
+                lanes[0] = _vfpu_dot_result(_fsub(
+                    _fmul(_vf32(s[1]), _vf32(t[2])), _fmul(_vf32(s[2]), _vf32(t[1]))))
+                lanes[1] = _vfpu_dot_result(_fsub(
+                    _fmul(_vf32(s[2]), _vf32(t[0])), _fmul(_vf32(s[0]), _vf32(t[2]))))
+                lanes[2] = _vfpu_dot_result(_fsub(
+                    _fmul(_vf32(s[0]), _vf32(t[1])), _fmul(_vf32(s[1]), _vf32(t[0]))))
+            elif sz == 4:  # vqmul.q: quaternion product
+                lanes[0] = _vfpu_dot_result(_fsum([
+                    _fmul(_vf32(s[0]), _vf32(t[3])), _fmul(_vf32(s[1]), _vf32(t[2])),
+                    _fmul(-_vf32(s[2]), _vf32(t[1])), _fmul(_vf32(s[3]), _vf32(t[0]))]))
+                lanes[1] = _vfpu_dot_result(_fsum([
+                    _fmul(-_vf32(s[0]), _vf32(t[2])), _fmul(_vf32(s[1]), _vf32(t[3])),
+                    _fmul(_vf32(s[2]), _vf32(t[0])), _fmul(_vf32(s[3]), _vf32(t[1]))]))
+                lanes[2] = _vfpu_dot_result(_fsum([
+                    _fmul(_vf32(s[0]), _vf32(t[1])), _fmul(-_vf32(s[1]), _vf32(t[0])),
+                    _fmul(_vf32(s[2]), _vf32(t[3])), _fmul(_vf32(s[3]), _vf32(t[2]))]))
+                lanes[3] = _vfpu_dot_result(_fsum([
+                    _fmul(_vf32(s[3]), _vf32(t[3])), _fmul(-_vf32(s[0]), _vf32(t[0])),
+                    _fmul(-_vf32(s[1]), _vf32(t[1])), _fmul(-_vf32(s[2]), _vf32(t[2]))]))
+            self._vfpu_write(sz, vd, self._vfpu_apply_d(lanes[:sz], sz))
+            self._vfpu_eat()
+            return
+        if rs == 29:       # vrot
+            imm = (op >> 16) & 31
+            negsin = (imm & 0x10) != 0
+            sin_lane = (imm >> 2) & 3
+            cos_lane = imm & 3
+            sv = self._vfpu_read(1, vs)
+            ang = _vf32(sv[0])
+            sine, cosine = _vfpu_sincos(ang)
+            if negsin:
+                sine = -sine
+            lanes = [0] * 4
+            for i in range(4):
+                lanes[i] = _vbits(sine)
+            lanes[cos_lane] = _vbits(cosine)
+            # D prefix applies except on the cosine lane
+            keep = self.vfpu_ctrl[2]
+            keep &= ~(3 << (cos_lane * 2)) & 0xFFFFF
+            keep &= ~(1 << (8 + cos_lane)) & 0xFFFFF
+            self.vfpu_ctrl[2] = keep
+            self._vfpu_write(4, vd, self._vfpu_apply_d(lanes, 4))
+            self._vfpu_eat()
+            return
+        self._vfpu_eat()
 
 
 # ----------------------------------------------------------- disassembler ---
@@ -1978,6 +3194,13 @@ def disasm_line(word, pc):
     }
     if op in mem_ops:
         return "{} {}, {}({})".format(mem_ops[op], N[rt], simm, N[rs])
+    if op in _VFPU_OPCODES:  # minimal VFPU disassembly for trace mode
+        names = {24: "vadd/vsub/vsbn/vdiv", 25: "vmul/vdot/vscl/vhdp/vcrs",
+                 27: "vcmp/vmin/vmax/vsge/vslt", 18: "cop2 (mfv/mtv/bc2)",
+                 50: "lv.s", 52: "vfpu 0x34", 53: "lvl/lvr.q", 54: "lv.q",
+                 55: "vpfx/viim/vfim", 58: "sv.s", 60: "vfpu matrix",
+                 61: "svl/svr.q", 62: "sv.q"}
+        return "{} ({:#x})".format(names.get(op, "vfpu"), word)
     return ".word 0x%08X" % word
 
 
@@ -3006,6 +4229,672 @@ def _build_hle_table():
         nid("F919F628"): ("SysMemUserForUser", "sceKernelTotalFreeMemSize"),
         nid("FA8A5739"): ("sceReg", "sceRegCloseRegistry"),
         nid("FEE03A2F"): ("scePower", "scePowerGetCpuClockFrequency"),
+        # ---- retail surface: every remaining import seen in CoO's symbol
+        # tables (scripts/ref/coo_imports.json), safe immediate-success stubs
+        nid("71B19E77"): ("IoFileMgrForUser", "sceIoLseekAsync"),
+        nid("A0B5A7C2"): ("IoFileMgrForUser", "sceIoReadAsync"),
+        nid("B293727F"): ("IoFileMgrForUser", "sceIoChangeAsyncPriority"),
+        nid("3251EA56"): ("IoFileMgrForUser", "sceIoPollAsync"),
+        nid("35DBD746"): ("IoFileMgrForUser", "sceIoWaitAsyncCB"),
+        nid("89AA9906"): ("IoFileMgrForUser", "sceIoOpenAsync"),
+        nid("E23EEC33"): ("IoFileMgrForUser", "sceIoWaitAsync"),
+        nid("BD2F1094"): ("LoadExecForUser", "sceKernelLoadExec"),
+        nid("13A5ABEF"): ("SysMemUserForUser", "sceKernelPrintf"),
+        nid("342061E5"): ("SysMemUserForUser", "sceKernelSetCompiledSdkVersion370"),
+        nid("F77D77CB"): ("SysMemUserForUser", "sceKernelSetCompilerVersion"),
+        nid("D979E9BF"): ("ThreadManForUser", "sceKernelAllocateFpl"),
+        nid("ED1410E0"): ("ThreadManForUser", "sceKernelDeleteFpl"),
+        nid("EDBA5844"): ("ThreadManForUser", "sceKernelDeleteCallback"),
+        nid("F6414A71"): ("ThreadManForUser", "sceKernelFreeFpl"),
+        nid("349D6D6C"): ("ThreadManForUser", "sceKernelCheckCallback"),
+        nid("369ED59D"): ("ThreadManForUser", "sceKernelGetSystemTimeLow"),
+        nid("383F7BCC"): ("ThreadManForUser", "sceKernelTerminateDeleteThread"),
+        nid("C07BB470"): ("ThreadManForUser", "sceKernelCreateFpl"),
+        nid("27E22EC2"): ("ThreadManForUser", "sceKernelResumeDispatchThread"),
+        nid("3AD58B8C"): ("ThreadManForUser", "sceKernelSuspendDispatchThread"),
+        nid("58B1F937"): ("ThreadManForUser", "sceKernelPollSema"),
+        nid("616403BA"): ("ThreadManForUser", "sceKernelTerminateThread"),
+        nid("17C1684E"): ("ThreadManForUser", "sceKernelReferThreadStatus"),
+        nid("D592AD1C"): ("ThreadManForUser", "sceKernelWakeupThread"),
+        nid("75156E8F"): ("ThreadManForUser", "sceKernelSuspendThread"),
+        nid("115AD2DE"): ("ThreadManForUser", "sceKernelResumeThread"),
+        nid("A7144800"): ("sceCtrl", "sceCtrlSetIdleCancelThreshold"),
+        nid("9C6EAAD7"): ("sceDisplay", "sceDisplayGetVcount"),
+        nid("DBA6C4C4"): ("sceDisplay", "sceDisplayGetFramePerSec"),
+        nid("1F6752AD"): ("sceGe_user", "sceGeEdramGetSize"),
+        nid("4C06E472"): ("sceGe_user", "sceGeContinue"),
+        nid("B77905EA"): ("sceGe_user", "sceGeEdramSetAddrTranslation"),
+        nid("EBD177D6"): ("scePower", "scePowerSetClockFrequency350"),
+        nid("04B7766E"): ("scePower", "scePowerRegisterCallback"),
+        nid("DFA8BAF8"): ("scePower", "scePowerUnregisterCallback"),
+        nid("56202973"): ("sceUmdUser", "sceUmdWaitDriveStatWithTimer"),
+        nid("B55249D2"): ("Kernel_Library", "sceKernelIsCpuIntrEnable"),
+    }
+
+
+# ============================================================== ge ==
+# Minimal software GE (the PSP's GPU command processor). Ports the command
+# register map from PPSSPP GPU/ge_constants.h, the vertex layout from
+# GPU/Common/VertexDecoderCommon.cpp (weights -> uv -> color -> normal ->
+# position, per-component alignment), and the screen transform from
+# GPU/Software/TransformUnit.cpp (clip -> viewport -> 4.4 screen coords).
+# Covers clears, textured/flat sprites and triangles with the blend and
+# texture formats retail splash screens use - enough for a boot path, not
+# a full GPU.
+
+_GE_CMD_PRIM = 0x04
+_GE_CMD_VADDR = 0x01
+_GE_CMD_IADDR = 0x02
+_GE_CMD_BASE = 0x10
+_GE_CMD_VERTEXTYPE = 0x12
+_GE_CMD_END = 0x0C
+_GE_CMD_FINISH = 0x0F
+_GE_CMD_FRAMEBUFPTR = 0x9C
+_GE_CMD_FRAMEBUFWIDTH = 0x9D
+_GE_CMD_FRAMEBUFPIXFORMAT = 0xD2
+_GE_CMD_CLEARMODE = 0xD3
+_GE_CMD_SCISSOR1 = 0xD4
+_GE_CMD_SCISSOR2 = 0xD5
+_GE_CMD_TEXADDR0 = 0xA0
+_GE_CMD_TEXBUFWIDTH0 = 0xA8
+_GE_CMD_TEXSIZE0 = 0xB8
+_GE_CMD_TEXFORMAT = 0xC3
+_GE_CMD_TEXMODE = 0xC2
+_GE_CMD_TEXSCALEU = 0x48
+_GE_CMD_TEXSCALEV = 0x49
+_GE_CMD_TEXOFFSETU = 0x4A
+_GE_CMD_TEXOFFSETV = 0x4B
+_GE_CMD_TEXMAPMODE = 0xC0
+_GE_CMD_TEXFUNC = 0xC9
+_GE_CMD_LOADCLUT = 0xC4
+_GE_CMD_CLUTFORMAT = 0xC5
+_GE_CMD_CLUTADDR = 0xB0
+_GE_CMD_CLUTADDRUPPER = 0xB1
+_GE_CMD_ALPHABLENDENABLE = 0x21
+_GE_CMD_BLENDMODE = 0xDF
+_GE_CMD_OFFSETX = 0x4C
+_GE_CMD_OFFSETY = 0x4D
+_GE_CMD_VIEWPORTXSCALE = 0x42
+_GE_CMD_VIEWPORTYSCALE = 0x43
+_GE_CMD_VIEWPORTZSCALE = 0x44
+_GE_CMD_VIEWPORTXCENTER = 0x45
+_GE_CMD_VIEWPORTYCENTER = 0x46
+_GE_CMD_VIEWPORTZCENTER = 0x47
+_GE_CMD_WORLDMATRIXNUMBER = 0x3A
+_GE_CMD_WORLDMATRIXDATA = 0x3B
+_GE_CMD_VIEWMATRIXNUMBER = 0x3C
+_GE_CMD_VIEWMATRIXDATA = 0x3D
+_GE_CMD_PROJMATRIXNUMBER = 0x3E
+_GE_CMD_PROJMATRIXDATA = 0x3F
+_GE_CMD_TEXMAPENABLE = 0x1E
+_GE_CMD_SHADEMODE = 0x50
+_GE_CMD_MINZ = 0xD6
+_GE_CMD_MAXZ = 0xD7
+
+_G24 = struct.Struct("<f")
+
+
+def _f24(word):
+    """GE 24-bit float (bits 31:8 of the command word)."""
+    try:
+        return _G24.unpack(struct.pack("<I", (word & 0xFFFFFF) << 8))[0]
+    except (struct.error, OverflowError):
+        return 0.0
+
+
+_G24_1 = (0x3F800000 >> 8)  # 1.0 as a float24 command word
+
+
+class GeEngine:
+    def __init__(self, hle):
+        self.hle = hle
+        self.regs = [0] * 256
+        self.regs[_GE_CMD_CLEARMODE] = 0
+        self.world = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+        self.view = list(self.world)
+        self.proj = list(self.world)
+        self.mtx_idx = 0
+        self.mtx_bank = {0x3A: self.world, 0x3C: self.view, 0x3E: self.proj}
+        self.regs[_GE_CMD_VIEWPORTXSCALE] = 0x3FC00000 >> 8   # 1.5 default?
+        self.lists = []
+        self.drawn_lists = 0
+
+    # --------------------------------------------------------- reg ops ---
+    def _cmd(self, cmd, data):
+        R = self.regs
+        if cmd == _GE_CMD_WORLDMATRIXNUMBER or \
+                cmd == _GE_CMD_VIEWMATRIXNUMBER or \
+                cmd == _GE_CMD_PROJMATRIXNUMBER:
+            self.mtx_idx = data & 15
+            self.mtx_bank[cmd] = self.world if cmd == _GE_CMD_WORLDMATRIXNUMBER \
+                else self.view if cmd == _GE_CMD_VIEWMATRIXNUMBER else self.proj
+            return
+        if cmd in (_GE_CMD_WORLDMATRIXDATA, _GE_CMD_VIEWMATRIXDATA,
+                   _GE_CMD_PROJMATRIXDATA):
+            bank = self.mtx_bank[cmd & 0xFF and cmd or cmd]
+            bank = {0x3B: self.world, 0x3D: self.view,
+                    0x3F: self.proj}[cmd]
+            if self.mtx_idx < 16:
+                bank[self.mtx_idx] = _f24(data)
+                self.mtx_idx += 1
+            return
+        R[cmd] = data
+
+    # ------------------------------------------------------- transforms --
+    def _to_screen(self, vx, vy, vz):
+        """3D vertex (post world/view/proj) -> 4.4 fixed screen coords."""
+        R = self.regs
+        w = 1.0
+        if w == 0:
+            w = 1.0
+        xs = _f24(R[_GE_CMD_VIEWPORTXSCALE])
+        ys = _f24(R[_GE_CMD_VIEWPORTYSCALE])
+        zs = _f24(R[_GE_CMD_VIEWPORTZSCALE])
+        xc = _f24(R[_GE_CMD_VIEWPORTXCENTER])
+        yc = _f24(R[_GE_CMD_VIEWPORTYCENTER])
+        zc = _f24(R[_GE_CMD_VIEWPORTZCENTER])
+        sx = vx / w * xs + xc
+        sy = vy / w * ys + yc
+        sz = vz / w * zs + zc
+        px = int(math.floor(sx * 16.0)) - (R[_GE_CMD_OFFSETX] & 0xFFFF)
+        py = int(math.floor(sy * 16.0)) - (R[_GE_CMD_OFFSETY] & 0xFFFF)
+        return px, py, max(0, min(65535, int(sz)))
+
+    def _to_screen_through(self, vx, vy, vz):
+        """Through-mode vertices are already in 4.4 fixed screen coords."""
+        return (int(vx * 16.0) & 0xFFFF, int(vy * 16.0) & 0xFFFF,
+                max(0, min(65535, int(vz * 65535.0 if abs(vz) <= 1.0 else vz))))
+
+    # -------------------------------------------------------- vertex rw --
+    _TCSIZE = (0, 2, 4, 8)
+    _TCALIGN = (0, 1, 2, 4)
+    _COLSIZE = (0, 0, 0, 0, 2, 2, 2, 4)
+    _COLALIGN = (0, 0, 0, 0, 2, 2, 2, 4)
+    _NRMSIZE = (0, 3, 6, 12)
+    _NRMALIGN = (0, 1, 2, 4)
+    _POSSIZE = (3, 3, 6, 12)
+    _POSALIGN = (1, 1, 2, 4)
+    _WTSIZE = (0, 1, 2, 4)
+
+    def _vsize(self, vtype):
+        tc = vtype & 3
+        col = (vtype >> 2) & 7
+        nrm = (vtype >> 5) & 3
+        pos = (vtype >> 7) & 3
+        wt = (vtype >> 9) & 3
+        nw = ((vtype >> 14) & 7) + 1
+        size = 0
+        size += self._WTSIZE[wt] * nw if wt else 0
+        size = (size + self._TCALIGN[tc] - 1) & ~(self._TCALIGN[tc] - 1) \
+            if tc else size
+        size += self._TCSIZE[tc] if tc else 0
+        size = (size + self._COLALIGN[col] - 1) & ~(self._COLALIGN[col] - 1) \
+            if col else size
+        size += self._COLSIZE[col] if col else 0
+        size = (size + self._NRMALIGN[nrm] - 1) & ~(self._NRMALIGN[nrm] - 1) \
+            if nrm else size
+        size += self._NRMSIZE[nrm] if nrm else 0
+        size = (size + self._POSALIGN[pos] - 1) & ~(self._POSALIGN[pos] - 1) \
+            if pos else size
+        size += self._POSSIZE[pos]
+        return size
+
+    def _read_u8(self, a):
+        off = self.hle._buf_off(a, 1)
+        return off[0][off[1]] if off else 0
+
+    def _read_u16(self, a):
+        off = self.hle._buf_off(a, 2)
+        if not off:
+            return 0
+        return off[0][off[1]] | (off[0][off[1] + 1] << 8)
+
+    def _read_u32(self, a):
+        off = self.hle._buf_off(a, 4)
+        if not off:
+            return 0
+        return int.from_bytes(off[0][off[1]:off[1] + 4], "little")
+
+    def _read_f32(self, a):
+        b = self._read_u32(a)
+        try:
+            return struct.unpack("<f", struct.pack("<I", b))[0]
+        except (struct.error, OverflowError):
+            return 0.0
+
+    def _read_vertex(self, vtype, addr):
+        """Decode one vertex -> (x, y, z, col8888, u, v) with through flag."""
+        tc = vtype & 3
+        col = (vtype >> 2) & 7
+        pos = (vtype >> 7) & 3
+        wt = (vtype >> 9) & 3
+        nw = ((vtype >> 14) & 7) + 1
+        through = (vtype >> 23) & 1
+        R = self.regs
+        off = 0
+        u = v = 0.0
+        rgba = 0
+        if wt:
+            off += self._WTSIZE[wt] * nw
+        if tc:
+            off = (off + self._TCALIGN[tc] - 1) & ~(self._TCALIGN[tc] - 1)
+            if tc == 1:
+                u = float(self._read_u8(addr + off)) / 128.0
+                v = float(self._read_u8(addr + off + 1)) / 128.0
+                off += 2
+            elif tc == 2:
+                u = float(self._read_u16(addr + off)) / 32768.0
+                v = float(self._read_u16(addr + off + 2)) / 32768.0
+                off += 4
+            else:
+                u = self._read_f32(addr + off)
+                v = self._read_f32(addr + off + 4)
+                off += 8
+            us = _f24(R[_GE_CMD_TEXSCALEU])
+            vs = _f24(R[_GE_CMD_TEXSCALEV])
+            uo = _f24(R[_GE_CMD_TEXOFFSETU])
+            vo = _f24(R[_GE_CMD_TEXOFFSETV])
+            u = u * us + uo
+            v = v * vs + vo
+        if col:
+            off = (off + self._COLALIGN[col] - 1) & ~(self._COLALIGN[col] - 1)
+            if col == 4:   # 5650
+                px = self._read_u16(addr + off)
+                rgba = 0xFF000000 | ((px & 31) * 255 // 31) | \
+                    ((px >> 5 & 63) * 255 // 63 << 8) | \
+                    ((px >> 11 & 31) * 255 // 31 << 16)
+                off += 2
+            elif col == 5:  # 5551
+                px = self._read_u16(addr + off)
+                rgba = ((0xFF if px & 0x8000 else 0) << 24) | \
+                    ((px & 31) * 255 // 31) | \
+                    ((px >> 5 & 31) * 255 // 31 << 8) | \
+                    ((px >> 10 & 31) * 255 // 31 << 16)
+                off += 2
+            elif col == 6:  # 4444
+                px = self._read_u16(addr + off)
+                rgba = ((px & 0xF000) << 16) | ((px & 0xF00) << 12) | \
+                    ((px & 0xF0) << 8) | (px & 0xF)
+                rgba |= (rgba >> 4) & 0x0F0F0F0F
+                off += 2
+            else:           # 8888 (ABGR in memory = RGBA word)
+                rgba = self._read_u32(addr + off)
+                off += 4
+        if (vtype >> 5) & 3:   # normal: skip its bytes
+            nrm = (vtype >> 5) & 3
+            off = (off + self._NRMALIGN[nrm] - 1) & ~(self._NRMALIGN[nrm] - 1)
+            off += self._NRMSIZE[nrm]
+        if pos == 1:
+            x = float(struct.unpack("<b", bytes([self._read_u8(addr + off)]))[0])
+            y = float(struct.unpack("<b", bytes([self._read_u8(addr + off + 1)]))[0])
+            z = float(struct.unpack("<b", bytes([self._read_u8(addr + off + 2)]))[0])
+            off += 3
+        elif pos == 2:
+            x = float(struct.unpack("<h", struct.pack("<H", self._read_u16(addr + off)))[0])
+            y = float(struct.unpack("<h", struct.pack("<H", self._read_u16(addr + off + 2)))[0])
+            z = float(struct.unpack("<h", struct.pack("<H", self._read_u16(addr + off + 4)))[0])
+            off += 6
+        else:
+            x = self._read_f32(addr + off)
+            y = self._read_f32(addr + off + 4)
+            z = self._read_f32(addr + off + 8)
+        # UV gen mode 1-3 (env map etc.) unsupported: pass through
+        return x, y, z, rgba, u, v, through
+
+    # --------------------------------------------------------- textures --
+    def _sample_tex(self, u, v):
+        R = self.regs
+        tw = 1 << (R[_GE_CMD_TEXSIZE0] & 0xF)
+        th = 1 << ((R[_GE_CMD_TEXSIZE0] >> 8) & 0xF)
+        fmt = R[_GE_CMD_TEXFORMAT] & 7
+        tu = int(math.floor(u))
+        tv = int(math.floor(v))
+        tu &= tw - 1
+        tv &= th - 1
+        addr = (R[_GE_CMD_TEXADDR0] & 0xFFFFF0) | \
+            ((R[_GE_CMD_TEXBUFWIDTH0] << 8) & 0x0F000000)
+        bufw = ((R[_GE_CMD_TEXBUFWIDTH0] & 0x3F) + 1) * 8
+        swizzled = R[_GE_CMD_TEXMODE] & 1
+        if swizzled:
+            texel = tv * bufw + tu
+            n = texel & ~0x1F
+            x = texel & 0x1F
+            x = ((x & 4) << 3) | ((x & 0x10) << 1) | ((x & 1) << 2) | \
+                ((x & 2) << 5) | ((x >> 5) & 3)
+            texel = n + x
+        else:
+            texel = tv * bufw + tu
+        if fmt == 0:    # 5650
+            px = self._read_u16(addr + texel * 2)
+            return 0xFF000000 | ((px & 31) * 255 // 31) | \
+                ((px >> 5 & 63) * 255 // 63 << 8) | \
+                ((px >> 11 & 31) * 255 // 31 << 16)
+        if fmt == 1:    # 5551
+            px = self._read_u16(addr + texel * 2)
+            return ((0xFF if px & 0x8000 else 0) << 24) | \
+                ((px & 31) * 255 // 31) | \
+                ((px >> 5 & 31) * 255 // 31 << 8) | \
+                ((px >> 10 & 31) * 255 // 31 << 16)
+        if fmt == 2:    # 4444
+            px = self._read_u16(addr + texel * 2)
+            out = ((px & 0xF000) << 16) | ((px & 0xF00) << 12) | \
+                ((px & 0xF0) << 8) | (px & 0xF)
+            return out | (out >> 4) & 0x0F0F0F0F
+        if fmt == 3:    # 8888
+            return self._read_u32(addr + texel * 4)
+        # indexed formats through the CLUT
+        clut_addr = ((R[_GE_CMD_CLUTADDRUPPER] & 0xFF) << 24) | \
+            (R[_GE_CMD_CLUTADDR] & 0xFFFFFF)
+        cfmt = R[_GE_CMD_CLUTFORMAT] & 3
+        if fmt == 4:    # T4
+            b = self._read_u8(addr + texel // 2)
+            idx = (b >> 4) if (tu & 1) == 0 else (b & 0xF)
+        elif fmt == 5:  # T8
+            idx = self._read_u8(addr + texel)
+        elif fmt == 6:  # T16
+            idx = self._read_u16(addr + texel * 2)
+        else:           # T32
+            idx = self._read_u32(addr + texel * 4)
+        if cfmt == 0:
+            px = self._read_u16(clut_addr + idx * 2)
+            return 0xFF000000 | ((px & 31) * 255 // 31) | \
+                ((px >> 5 & 63) * 255 // 63 << 8) | \
+                ((px >> 11 & 31) * 255 // 31 << 16)
+        if cfmt == 1:
+            px = self._read_u16(clut_addr + idx * 2)
+            return ((0xFF if px & 0x8000 else 0) << 24) | \
+                ((px & 31) * 255 // 31) | \
+                ((px >> 5 & 31) * 255 // 31 << 8) | \
+                ((px >> 10 & 31) * 255 // 31 << 16)
+        if cfmt == 2:
+            px = self._read_u16(clut_addr + idx * 2)
+            out = ((px & 0xF000) << 16) | ((px & 0xF00) << 12) | \
+                ((px & 0xF0) << 8) | (px & 0xF)
+            return out | (out >> 4) & 0x0F0F0F0F
+        return self._read_u32(clut_addr + idx * 4)
+
+    # ---------------------------------------------------------- target ---
+    def _fb_setup(self):
+        R = self.regs
+        addr = 0x04000000 | (R[_GE_CMD_FRAMEBUFPTR] & 0x1FFFFC)
+        # FRAMEBUFWIDTH carries the stride in pixels (0x9D data = width)
+        stride = (R[_GE_CMD_FRAMEBUFWIDTH] & 0x3FF)
+        fmt = R[_GE_CMD_FRAMEBUFPIXFORMAT] & 3
+        return addr, stride * (4 if fmt == 3 else 2), fmt
+
+    def _fb_write(self, addr, stride, fmt, x, y, px8888):
+        off = self.hle._buf_off(addr + y * stride + x * (2 if fmt != 3 else 4), 4)
+        if off is None:
+            return
+        buf, o = off
+        if fmt == 3:      # 8888: px8888 is ABGR (PSP native word)
+            buf[o:o + 4] = struct.pack("<I", px8888)
+        elif fmt == 0:    # 5650: R = byte0, G = byte1, B = byte2
+            r = (px8888 >> 0) & 0xF8
+            g = (px8888 >> 8) & 0xFC
+            b = (px8888 >> 16) & 0xF8
+            buf[o:o + 2] = struct.pack("<H", (r >> 3) | (g << 3) | (b << 8))
+        elif fmt == 1:    # 5551
+            r = (px8888 >> 0) & 0xF8
+            g = (px8888 >> 8) & 0xF8
+            b = (px8888 >> 16) & 0xF8
+            a = 0x8000 if (px8888 >> 24) & 0x80 else 0
+            buf[o:o + 2] = struct.pack("<H", a | (r >> 3) | (g << 2) | (b << 7))
+        else:             # 4444
+            buf[o:o + 2] = struct.pack(
+                "<H", ((px8888 >> 20) & 0xF000) | ((px8888 >> 16) & 0xF00) |
+                ((px8888 >> 8) & 0xF0) | (px8888 & 0xF))
+
+    def _fb_read(self, addr, stride, fmt, x, y):
+        sz = 4 if fmt == 3 else 2
+        off = self.hle._buf_off(addr + y * stride + x * sz, sz)
+        if off is None:
+            return 0
+        buf, o = off
+        raw = int.from_bytes(buf[o:o + sz], "little")
+        if fmt == 3:
+            return raw
+        if fmt == 0:
+            r = (raw >> 11) & 31
+            g = (raw >> 5) & 63
+            b = raw & 31
+            return 0xFF000000 | (r * 255 // 31) | \
+                (g * 255 // 63 << 8) | (b * 255 // 31 << 16)
+        if fmt == 1:
+            return ((0xFF if raw & 0x8000 else 0) << 24) | \
+                ((raw & 31) * 255 // 31) | \
+                ((raw >> 5 & 31) * 255 // 31 << 8) | \
+                ((raw >> 10 & 31) * 255 // 31 << 16)
+        out = ((raw & 0xF000) << 16) | ((raw & 0xF00) << 12) | \
+            ((raw & 0xF0) << 8) | (raw & 0xF)
+        return out | (out >> 4) & 0x0F0F0F0F
+
+    # ------------------------------------------------------ rasterizer ---
+    def _draw_prim(self, prim, count, vtype):
+        R = self.regs
+        vaddr = ((R[_GE_CMD_BASE] & 0xF0000) << 8) | \
+            (R[_GE_CMD_VADDR] & 0x00FFFFFF)
+        vsz = self._vsize(vtype)
+        clearmode = R[_GE_CMD_CLEARMODE] & 0xF00
+        tex_on = (R[_GE_CMD_TEXMAPENABLE] & 1) != 0 and not clearmode
+        through = (vtype >> 23) & 1
+        fbaddr, stride, fmt = self._fb_setup()
+        x1r = (R[_GE_CMD_SCISSOR2] & 0x3FF) + 1
+        y1r = ((R[_GE_CMD_SCISSOR2] >> 10) & 0x3FF) + 1
+        V = []
+
+        def readv(i):
+            a = vaddr + i * vsz
+            v = self._read_vertex(vtype, a)
+            if through:
+                px, py, z = self._to_screen_through(v[0], v[1], v[2])
+            else:
+                cx, cy, cz, cw = self._transform(v[0], v[1], v[2])
+                px, py, z = self._to_screen(cx, cy, cz)
+            return (px >> 4, py >> 4, z, v[3], v[4], v[5])
+
+        for i in range(count):
+            try:
+                V.append(readv(i))
+            except Exception:
+                V.append((0, 0, 0, 0xFF000000, 0.0, 0.0))
+
+        if prim == 6:      # sprites: 2 verts = rect
+            for i in range(0, count - 1, 2):
+                a, b = V[i], V[i + 1]
+                col = a[3]
+                x0, y0 = min(a[0], b[0]), min(a[1], b[1])
+                x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+                self._fill_rect(fbaddr, stride, fmt, x0, y0, x1, y1, col,
+                                 a[4], a[5], b[4], b[5], tex_on, clearmode,
+                                 a[2], x1r, y1r)
+        elif prim in (3, 4, 5):   # triangles / strip / fan
+            idx = []
+            if prim == 3:
+                idx = [(i, i + 1, i + 2) for i in range(0, count - 2, 3)]
+            elif prim == 4:
+                for i in range(count - 2):
+                    if i % 2 == 0:
+                        idx.append((i, i + 1, i + 2))
+                    else:
+                        idx.append((i + 1, i, i + 2))
+            else:
+                for i in range(1, count - 1):
+                    idx.append((0, i, i + 1))
+            for (ia, ib, ic) in idx:
+                if ia >= count or ib >= count or ic >= count:
+                    continue
+                self._fill_tri(fbaddr, stride, fmt, V[ia], V[ib], V[ic],
+                               tex_on, clearmode, x1r, y1r)
+        else:              # points / lines: draw points
+            for i in range(count - 1):
+                a, b = V[i], V[i + 1]
+                self._fill_rect(fbaddr, stride, fmt, a[0], a[1], a[0] + 1,
+                                a[1] + 1, a[3], a[4], a[5], b[4], b[5],
+                                tex_on, clearmode, a[2], x1r, y1r)
+
+    def _transform(self, x, y, z):
+        """world -> view -> proj (row-major 4x4 as the GE stores them)."""
+        w, vi, p = self.world, self.view, self.proj
+
+        def mul(m, v):
+            return (
+                m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3],
+                m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + m[7],
+                m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + m[11],
+                m[12] * v[0] + m[13] * v[1] + m[14] * v[2] + m[15],
+            )
+        c1 = mul(w, (x, y, z, 1.0))
+        c2 = mul(vi, c1)
+        return mul(p, c2)
+
+    def _fill_rect(self, fb, stride, fmt, x0, y0, x1, y1, col, u0, v0, u1, v1,
+                   tex_on, clearmode, z, scx, scy):
+        if x1 <= x0 or y1 <= y0:
+            return
+        if clearmode & 0x100:   # color clear: whole rect with vertex color
+            col = col if col else 0xFF000000
+            du = (u1 - u0) / max(1, x1 - x0) if x1 != x0 else 0.0
+            dv = (v1 - v0) / max(1, y1 - y0) if y1 != y0 else 0.0
+            for yy in range(max(0, y0), min(scy, y1)):
+                for xx in range(max(0, x0), min(scx, x1)):
+                    self._fb_write(fb, stride, fmt, xx, yy, col)
+        elif clearmode:
+            return
+        else:
+            du = ((u1 - u0) / max(1, (x1 - x0))) if x1 != x0 else 0.0
+            dv = ((v1 - v0) / max(1, (y1 - y0))) if y1 != y0 else 0.0
+            for yy in range(max(0, y0), min(scy, y1)):
+                uu = u0 + dv * 0 * 0 + (yy - y0) * dv * 0
+                vv = v0 + (yy - y0) * dv
+                for xx in range(max(0, x0), min(scx, x1)):
+                    c = self._sample_tex(uu, vv) if tex_on else col
+                    self._fb_write(fb, stride, fmt, xx, yy, c)
+                    uu += du
+
+    def _fill_tri(self, fb, stride, fmt, a, b, c, tex_on, clearmode, scx, scy):
+        if clearmode:
+            return
+        x0, y0 = min(a[0], min(b[0], c[0])), min(a[1], min(b[1], c[1]))
+        x1, y1 = max(a[0], max(b[0], c[0])), max(a[1], max(b[1], c[1]))
+        if x1 - x0 > 4096 or y1 - y0 > 4096:
+            return    # degenerate guard: skip absurd triangles
+        area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if area == 0:
+            return
+        for yy in range(max(0, y0), min(scy, y1 + 1)):
+            for xx in range(max(0, x0), min(scx, x1 + 1)):
+                w0 = ((b[0] - a[0]) * (yy - a[1]) -
+                      (b[1] - a[1]) * (xx - a[0]))
+                w1 = ((c[0] - b[0]) * (yy - b[1]) -
+                      (c[1] - b[1]) * (xx - b[0]))
+                w2 = ((a[0] - c[0]) * (yy - c[1]) -
+                      (a[1] - c[1]) * (xx - c[0]))
+                ok = (w0 >= 0 and w1 >= 0 and w2 >= 0) if area > 0 else \
+                    (w0 <= 0 and w1 <= 0 and w2 <= 0)
+                if not ok:
+                    continue
+                la = w1 / area if area else 0.0
+                lb = w2 / area if area else 0.0
+                lc = 1.0 - la - lb
+                if tex_on:
+                    u = lc * a[4] + la * b[4] + lb * c[4]
+                    v = lc * a[5] + la * b[5] + lb * c[5]
+                    px = self._sample_tex(u, v)
+                else:
+                    px = a[3]
+                self._fb_write(fb, stride, fmt, xx, yy, px)
+
+    # ------------------------------------------------------------ lists --
+    def enqueue(self, start, stall=None):
+        self.lists.append(start & 0xFFFFFFFE)
+        self._run(start & 0xFFFFFFFE)
+
+    def _run(self, start):
+        hle = self.hle
+        pc = start
+        n = 0
+        base = 0
+        while True:
+            try:
+                word = hle.m.r32(0x08000000 | (pc & 0x07FFFFFC))
+            except Exception:
+                break
+            cmd = (word >> 24) & 0xFF
+            data = word & 0xFFFFFF
+            if cmd == _GE_CMD_END and (data & 0x01) == 0x01:
+                break
+            if cmd == _GE_CMD_FINISH and (data & 0x01) == 0x01:
+                break
+            if cmd == _GE_CMD_PRIM:
+                count = (data >> 16) & 0xFFFF
+                prim = data & 0xFF
+                if prim <= 6 and count:
+                    self._draw_prim(prim, count, self.regs[_GE_CMD_VERTEXTYPE])
+            elif cmd <= 0xFF:
+                self._cmd(cmd, data)
+            n += 1
+            if n > 400000:
+                break
+            pc += 4
+        self.drawn_lists += 1
+
+
+class PspThread:
+    """One schedulable PSP thread: saved register context + wait state."""
+
+    __slots__ = ("tid", "name", "entry", "prio", "stack_top", "stack_size",
+                 "state", "wait_kind", "wait_id", "wait_need", "wait_mode",
+                 "out_ptr", "wake_frame", "regs", "rseq", "suspend_depth",
+                 "prev_state")
+
+    def __init__(self, tid, name, entry, prio, stack_top):
+        self.tid = tid
+        self.name = name
+        self.entry = entry
+        self.prio = prio          # lower = higher priority (PSP convention)
+        self.stack_top = stack_top
+        self.stack_size = 0
+        self.state = "dormant"    # dormant/ready/run/wait/suspended/dead
+        self.wait_kind = None     # vblank/delay/sleep/sema/flag/threadend
+        self.wait_id = None
+        self.wait_need = 0
+        self.wait_mode = 0
+        self.out_ptr = 0
+        self.wake_frame = 0
+        self.regs = None
+        self.rseq = 0             # round-robin sequence within a priority
+        self.suspend_depth = 0
+        self.prev_state = "ready"
+
+
+def _thread_state(cpu):
+    """Snapshot the live CPU context into a dict for a PspThread."""
+    return {
+        "r": list(cpu.r), "hi": cpu.hi, "lo": cpu.lo,
+        "fpr": list(cpu.fpr), "fcsr": cpu.fcsr,
+        "v": list(cpu.v), "vfpu_ctrl": list(cpu.vfpu_ctrl),
+        "vrnd": cpu._vrnd_state, "pc": cpu.pc & 0xFFFFFFFF,
+    }
+
+
+def _thread_restore(cpu, st):
+    cpu.r[:] = st["r"]
+    cpu.hi = st["hi"]
+    cpu.lo = st["lo"]
+    cpu.fpr[:] = st["fpr"]
+    cpu.fcsr = st["fcsr"]
+    cpu.v[:] = st["v"]
+    cpu.vfpu_ctrl[:] = st["vfpu_ctrl"]
+    cpu._vrnd_state = st["vrnd"]
+
+
+def _fresh_state():
+    return {
+        "r": [0] * 32, "hi": 0, "lo": 0,
+        "fpr": [0] * 32, "fcsr": 0,
+        "v": [0] * 128, "vfpu_ctrl": [0xE4, 0xE4, 0, 0] + [0] * 12,
+        "vrnd": 0x12345678, "pc": 0,
     }
 
 
@@ -3041,6 +4930,20 @@ class PspHLE:
         self._rng = None
         self._t0 = time.monotonic()
         self._warned = set()
+        # ---- thread scheduler state
+        self.threads = {}        # tid -> PspThread
+        self.semas = {}          # uid -> {count, max, init, name}
+        self.flags = {}          # uid -> {bits, name}
+        self._next_tid = 0x11
+        self._uid = 0x60
+        self._frame_index = 0
+        self._rr_seq = 0
+        self._next_rr = 0
+        self._cur = None
+        self.frame_done = False        # scheduler-side frame boundary
+        self.sched_active = False
+        self._stack_top = 0x09FFF000   # thread stacks grow downward
+        self.ge = None            # GeEngine (created lazily)
         self._table = _build_hle_table()
         for nid, (lib, name) in self._table.items():
             self.names[nid] = "%s/%s" % (lib, name)
@@ -3119,20 +5022,30 @@ class PspHLE:
         self.m.w32(a[2], self.fb[2])
         return None
 
+    def _vblank_block(self):
+        """WaitVblank family: block the current thread until the next vblank;
+        other threads keep running the rest of the frame."""
+        t = self._cur
+        if t is not None:
+            t.state = "wait"
+            t.wait_kind = "vblank"
+        else:
+            self.cpu.frame_done = True   # legacy no-scheduler path
+
     def h_sceDisplayWaitVblankStart(self):
-        self.cpu.frame_done = True
+        self._vblank_block()
         return None
 
     def h_sceDisplayWaitVblank(self):
-        self.cpu.frame_done = True
+        self._vblank_block()
         return None
 
     def h_sceDisplayWaitVblankCB(self):
-        self.cpu.frame_done = True
+        self._vblank_block()
         return None
 
     def h_sceDisplayWaitVblankStartCB(self):
-        self.cpu.frame_done = True
+        self._vblank_block()
         return None
 
     def h_sceDisplayIsVblank(self):
@@ -3190,80 +5103,375 @@ class PspHLE:
         return None
 
     # ---------------------------------------------------------- threads ----
+    # Real cooperative scheduler (the PSP model): threads own register
+    # contexts, run in priority order with round-robin quanta, and actually
+    # block on semaphores / event flags / delays / vblank. Retail games
+    # spawn worker threads that hand off through sync objects - without
+    # this they stall on the first wait and the screen stays black.
+    QUANTUM = 100_000          # instructions per scheduling turn
+    USEC_PER_FRAME = 16683     # 1 frame @ 59.94 Hz, for DelayThread
+
+    def spawn_main(self):
+        """Capture the running CPU state as the initial (module_start)
+        thread and activate the scheduler."""
+        if self._cur is not None:
+            return
+        c = self.cpu
+        t = PspThread(self._next_tid, "main", c.pc, 0x20, PSP_STACK_TOP)
+        self._next_tid += 1
+        t.regs = _thread_state(c)
+        self.threads[t.tid] = t
+        self._cur = t
+        t.state = "ready"   # schedule() picks it up on the first turn
+        self.sched_active = True
+
+    def _save_cur(self):
+        if self._cur is not None:
+            self._cur.regs = _thread_state(self.cpu)
+
+    def _load_cur(self, t):
+        _thread_restore(self.cpu, t.regs)
+        self._cur = t
+
+    def _wake_for_frame(self):
+        """A new frame begins: wake vblank waiters and expired delays."""
+        now = self._frame_index
+        for t in self.threads.values():
+            if t.state == "wait" and t.wait_kind == "vblank":
+                t.state = "ready"
+            elif t.state == "wait" and t.wait_kind == "delay" \
+                    and now >= t.wake_frame:
+                t.state = "ready"
+        self._next_rr = 0
+
+    def _pick(self):
+        ready = [t for t in self.threads.values() if t.state == "ready"]
+        if not ready:
+            return None
+        ready.sort(key=lambda t: (t.prio, t.rseq))
+        # round-robin within the same priority: rotate the ready sequence
+        top = ready[0].prio
+        same = [t for t in ready if t.prio == top]
+        t = same[self._next_rr % len(same)]
+        self._next_rr = self._next_rr + 1
+        for x in same:
+            x.rseq = self._rr_seq = self._rr_seq + 1
+        t.state = "run"
+        return t
+
+    def _yield_current(self):
+        """Return the current thread to the ready queue (quantum expiry)."""
+        t = self._cur
+        if t is not None and t.state == "run":
+            t.state = "ready"
+
+    def _any_waiters(self):
+        return any(t.state == "wait" for t in self.threads.values())
+
+    def _switch_threads(self):
+        """Save the live CPU state, pick the next runnable thread, restore
+        it. Returns True if a live thread is loaded."""
+        cur = self._cur
+        if cur is not None and cur.state == "run":
+            cur.state = "ready"
+        t = self._pick()
+        if t is None:
+            self._cur = None
+            return False
+        self._save_cur()
+        self._load_cur(t)
+        self.cpu.pc = t.regs["pc"] & 0xFFFFFFFF
+        self.cpu.npc = (t.regs["pc"] + 4) & 0xFFFFFFFF
+        return True
+
+    def schedule(self, max_steps):
+        """One frame of multi-threaded execution. Frame boundary: every
+        thread has blocked (vblank waiters wake next frame) or the step
+        budget ran out."""
+        cpu = self.cpu
+        # spawn_main() happens once at boot (boot_elf); the scheduler only
+        # picks existing threads here - re-spawning would duplicate main.
+        self._frame_index += 1
+        self._wake_for_frame()
+        steps = 0
+        while steps < max_steps and cpu.running and not self.frame_done:
+            t = self._pick()
+            if t is None:
+                if self._any_waiters() or not self.threads:
+                    self.frame_done = True   # everyone asleep till next frame
+                    break
+                self.parked = True           # all threads dead/blocked forever
+                self.exit_status = 0
+                cpu.running = False
+                break
+            # load the picked thread's register context into the live CPU
+            _thread_restore(cpu, t.regs)
+            self._cur = t
+            cpu.pc = t.regs["pc"] & 0xFFFFFFFF
+            cpu.npc = (cpu.pc + 4) & 0xFFFFFFFF
+            n = self._run_thread(t, min(self.QUANTUM, max_steps - steps))
+            steps += n
+            if t.state == "run":              # quantum expired -> back to ready
+                t.state = "ready"
+        return steps
+
+    def _run_thread(self, t, budget):
+        """Run one thread until it blocks, dies, exhausts its quantum, or
+        the frame ends. Mirrors the single-thread run_frame block loop."""
+        cpu = self.cpu
+        hstubs = self.stubs
+        blocks = cpu._blocks
+        pc = cpu.pc & 0xFFFFFFFF
+        steps = 0
+        blocked = False
+        try:
+            while steps < budget and not self.frame_done and cpu.running:
+                if t.state != "run":          # blocked or dead inside an HLE call
+                    blocked = True
+                    break
+                if pc & 3:
+                    raise CpuError("PC not aligned: 0x%08X" % pc)
+                fn = hstubs.get(pc)
+                if fn is not None:
+                    newpc = self.call(fn, pc)
+                    steps += 2
+                    if newpc is not None:
+                        pc = newpc & 0xFFFFFFFF
+                    else:
+                        pc = cpu.r[31] & 0xFFFFFFFF
+                    continue
+                blk = blocks.get(pc)
+                if blk is None:
+                    blk = cpu._compile_block(pc)
+                ret = blk[0]()
+                pc = ret[0]
+                steps += ret[1]
+        finally:
+            t.regs = _thread_state(cpu)
+            t.regs["pc"] = pc & 0xFFFFFFFF
+            cpu.pc = pc & 0xFFFFFFFF
+            cpu.npc = (pc + 4) & 0xFFFFFFFF
+            cpu.steps += steps
+            self._cur = t if not blocked else self._cur
+        if blocked:
+            t.regs["pc"] = pc & 0xFFFFFFFF
+            self._cur = None    # thread parked; scheduler picks another
+        return steps
+
+    def _alloc_stack(self, size):
+        """Allocate a thread stack from the descending stack heap."""
+        size = max(4096, ((size or 4096) + 0xFF) & ~0xFF)
+        self._stack_top -= size
+        return self._stack_top
+
+    # ---------------------------------------------------- thread imports ---
     def h_sceKernelCreateThread(self):
         a = self._args(6)
-        self._thread_entry = a[1]
-        self._thread_stack = a[3]
-        self.cpu.r[2] = self._tid  # thread id
-        self._tid += 1
+        name = self._cstr(a[0])[:31] if a[0] else "thread"
+        prio = a[2] if a[2] else 0x20
+        stack_size = a[3]
+        stack_top = self._alloc_stack(stack_size)
+        t = PspThread(self._next_tid, name, a[1], prio, stack_top)
+        t.stack_size = stack_size
+        self._next_tid += 1
+        self.threads[t.tid] = t     # DORMANT until StartThread
+        self.cpu.r[2] = t.tid
         return None
 
     def h_sceKernelStartThread(self):
         a = self._args(3)
-        # copy the arg block onto the fresh thread stack, PSP-style
-        arglen = a[1]
+        t = self.threads.get(a[0])
+        if t is None:
+            self.cpu.r[2] = 0x800201CB   # SCE_KERNEL_ERROR_UNKNOWN_THID
+            return None
+        arglen = min(a[1], 4096) if a[1] else 0
         argp = a[2]
-        stack = PSP_STACK_TOP
+        sp = t.stack_top
         if arglen:
-            arglen = min(arglen, 4096)
-            sp = (stack - arglen) & 0xFFFFFFF0
+            sp = (t.stack_top - arglen) & 0xFFFFFFF0
             off = self._buf_off(sp, arglen)
             src = self._buf_off(argp, arglen)
             if off is not None and src is not None:
-                off[0][off[1]:off[1] + arglen] = bytes(src[0][src[1]:src[1] + arglen])
-        else:
-            sp = stack
-        R = self.cpu.r
-        R[29] = sp - 64  # room for a small caller frame
-        R[4] = arglen
-        R[5] = sp
-        R[6] = 0
-        R[7] = 0
-        return self._thread_entry or self.cpu.r[31]
-
-    def h_sceKernelDeleteThread(self):
+                off[0][off[1]:off[1] + arglen] = \
+                    bytes(src[0][src[1]:src[1] + arglen])
+        if t.state not in ("dormant",):
+            self.cpu.r[2] = 0x80020209
+            return None
+        t.regs = _fresh_state()
+        t.regs["pc"] = t.entry
+        Rn = t.regs["r"]
+        Rn[29] = (sp - 64) & 0xFFFFFFFF
+        Rn[4] = arglen
+        Rn[5] = sp
+        Rn[6] = 0
+        Rn[7] = 0
+        Rn[31] = 0     # thread entry returns nowhere; ExitThread ends it
+        t.state = "ready"
+        self._rr_seq = self._rr_seq + 1
+        t.rseq = self._rr_seq
+        self.cpu.r[2] = 0
         return None
 
-    def h_sceKernelExitThread(self):
-        self.parked = True
+    def h_sceKernelDeleteThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None and t is not self._cur and t.state != "run":
+            del self.threads[a[0]]
+        return None
+
+    def _exit_current(self):
+        t = self._cur
         self.exit_status = _s32(self.cpu.r[4])
-        self.cpu.frame_done = True
+        if t is not None:
+            t.state = "dead"
+            self._cur = None
+        else:
+            # legacy single-thread path (HLE used without the scheduler)
+            self.parked = True
+            self.cpu.frame_done = True
+            return
+        # wake threads waiting on this thread's end
+        for x in self.threads.values():
+            if x.state == "wait" and x.wait_kind == "threadend" \
+                    and x.wait_id == t.tid:
+                x.state = "ready"
+                self._rr_seq += 1
+                x.rseq = self._rr_seq
+        alive = [x for x in self.threads.values()
+                 if x.state in ("run", "ready", "wait")]
+        if not alive:
+            self.parked = True   # whole app finished
+            self.cpu.frame_done = True
+        elif t is not None and t.name == "main" and len(self.threads) <= 1:
+            self.parked = True
+            self.cpu.frame_done = True
+
+    def h_sceKernelExitThread(self):
+        self._exit_current()
         return None
 
     def h_sceKernelExitDeleteThread(self):
-        self.parked = True
-        self.exit_status = _s32(self.cpu.r[4])
-        self.cpu.frame_done = True
+        t = self._cur
+        if t is not None:
+            self.threads.pop(t.tid, None)
+        self._exit_current()
         return None
 
     def h_sceKernelSleepThread(self):
-        self.cpu.frame_done = True
+        t = self._cur
+        if t is None:
+            self.cpu.frame_done = True
+            return None
+        t.state = "wait"
+        t.wait_kind = "sleep"
         return None
 
     def h_sceKernelSleepThreadCB(self):
-        self.cpu.frame_done = True
+        return self.h_sceKernelSleepThread()
+
+    def h_sceKernelWakeupThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None and t.state == "wait" and t.wait_kind == "sleep":
+            t.state = "ready"
+            self._rr_seq = self._rr_seq + 1
+            t.rseq = self._rr_seq
+            self.cpu.r[2] = 0
+        else:
+            self.cpu.r[2] = 0x80020200
         return None
 
     def h_sceKernelDelayThread(self):
-        self.cpu.frame_done = True  # 1 simulated frame per delay call
+        t = self._cur
+        a = self._args(1)
+        if t is None:
+            self.cpu.frame_done = True   # legacy path: 1 frame per delay
+            return None
+        t.state = "wait"
+        t.wait_kind = "delay"
+        t.wake_frame = self._frame_index + max(1, a[0] // self.USEC_PER_FRAME)
         return None
 
     def h_sceKernelDelayThreadCB(self):
-        self.cpu.frame_done = True
+        return self.h_sceKernelDelayThread()
+
+    def h_sceKernelSuspendThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None and t.state in ("ready", "run", "wait"):
+            t.suspend_depth += 1
+            if t.state != "wait":
+                t.prev_state = t.state
+                t.state = "suspended"
+            self.cpu.r[2] = 0
+        else:
+            self.cpu.r[2] = 0x80020200
+        return None
+
+    def h_sceKernelResumeThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None and t.state == "suspended":
+            t.suspend_depth = max(0, t.suspend_depth - 1)
+            if t.suspend_depth == 0:
+                t.state = t.prev_state or "ready"
+            self.cpu.r[2] = 0
+        else:
+            self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelTerminateDeleteThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None:
+            if t is self._cur:
+                self._exit_current()
+            else:
+                del self.threads[a[0]]
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelTerminateThread(self):
+        a = self._args(1)
+        t = self.threads.get(a[0])
+        if t is not None and t is not self._cur:
+            t.state = "dead"
+        self.cpu.r[2] = 0
         return None
 
     def h_sceKernelGetThreadId(self):
-        self.cpu.r[2] = self._tid - 1
+        self.cpu.r[2] = self._cur.tid if self._cur is not None \
+            else self._next_tid - 1
         return None
 
     def h_sceKernelGetThreadCurrentPriority(self):
-        self.cpu.r[2] = 0x20
+        self.cpu.r[2] = self._cur.prio if self._cur is not None else 0x20
         return None
 
     def h_sceKernelChangeThreadPriority(self):
+        a = self._args(2)
+        t = self.threads.get(a[0])
+        if t is not None:
+            t.prio = a[1]
         return None
 
     def h_sceKernelWaitThreadEnd(self):
+        a = self._args(2)
+        t = self.threads.get(a[0])
+        cur = self._cur
+        if t is not None and cur is not None and t.state != "dead":
+            cur.state = "wait"
+            cur.wait_kind = "threadend"
+            cur.wait_id = a[0]
+        return None
+
+    def h_sceKernelReferThreadStatus(self):
+        a = self._args(2)
+        if a[1]:
+            off = self._buf_off(a[1], 96)
+            if off is not None:
+                off[0][off[1]:off[1] + 96] = bytes(96)
+        self.cpu.r[2] = 0
         return None
 
     def h_sceKernelCreateCallback(self):
@@ -3274,47 +5482,274 @@ class PspHLE:
         self.cpu.r[2] = int((time.monotonic() - self._t0) * 1000000) & 0xFFFFFFFF
         return None
 
-    # semaphores / event flags / mutexes: immediate-success fakes
+    def h_sceKernelGetSystemTimeLow(self):
+        self.cpu.r[2] = int((time.monotonic() - self._t0) * 1000000) & 0xFFFFFFFF
+        return None
+
+    # ------------------------------------------------- sync primitives ----
     def h_sceKernelCreateSema(self):
-        self.cpu.r[2] = 0x60
+        a = self._args(5)
+        self._uid += 1
+        self.semas[self._uid] = {"count": a[2], "max": a[3] or 1,
+                                 "init": a[2], "name": self._cstr(a[0])[:31]}
+        self.cpu.r[2] = self._uid
         return None
 
     def h_sceKernelDeleteSema(self):
+        a = self._args(1)
+        self.semas.pop(a[0], None)
+        for t in self.threads.values():
+            if t.state == "wait" and t.wait_kind == "sema" \
+                    and t.wait_id == a[0]:
+                t.state = "ready"
         return None
 
+    def _sema_take(self, sid, t):
+        s = self.semas.get(sid)
+        if s is None:
+            self.cpu.r[2] = 0x800201C9
+            return False
+        if s["count"] > 0:
+            s["count"] -= 1
+            self.cpu.r[2] = 0
+            return True
+        if t is None:
+            self.cpu.r[2] = 0x800201C9   # would block (poll)
+            return False
+        t.state = "wait"
+        t.wait_kind = "sema"
+        t.wait_id = sid
+        return False
+
     def h_sceKernelWaitSema(self):
+        self._sema_take(self._args(2)[0], self._cur)
         return None
 
     def h_sceKernelWaitSemaCB(self):
+        return self.h_sceKernelWaitSema()
+
+    def h_sceKernelPollSema(self):
+        self._sema_take(self._args(2)[0], None)
         return None
 
     def h_sceKernelSignalSema(self):
+        a = self._args(2)
+        s = self.semas.get(a[0])
+        if s is None:
+            self.cpu.r[2] = 0x800201C9
+            return None
+        s["count"] = min(s["max"], s["count"] + a[1])
+        # wake one waiting thread per unit signaled
+        for _ in range(a[1]):
+            waiter = None
+            for t in sorted(self.threads.values(),
+                            key=lambda x: (x.prio, x.rseq)):
+                if t.state == "wait" and t.wait_kind == "sema" \
+                        and t.wait_id == a[0]:
+                    waiter = t
+                    break
+            if waiter is None:
+                break
+            waiter.state = "ready"
+            self._rr_seq = self._rr_seq + 1
+            waiter.rseq = self._rr_seq
+            s["count"] -= 1
+        self.cpu.r[2] = 0
         return None
 
     def h_sceKernelReferSemaStatus(self):
         return None
 
     def h_sceKernelCreateEventFlag(self):
-        self.cpu.r[2] = 0x70
+        a = self._args(4)
+        self._uid += 1
+        self.flags[self._uid] = {"bits": a[2], "name": self._cstr(a[0])[:31]}
+        self.cpu.r[2] = self._uid
         return None
 
     def h_sceKernelDeleteEventFlag(self):
+        a = self._args(1)
+        self.flags.pop(a[0], None)
         return None
 
+    def _flag_check(self, pat, need, mode):
+        if mode == 1:                # OR
+            return (pat & need) != 0, pat & need
+        return (pat & need) == need, pat & need   # AND (mode 0/2)
+
     def h_sceKernelSetEventFlag(self):
+        a = self._args(2)
+        f = self.flags.get(a[0])
+        if f is None:
+            self.cpu.r[2] = 0x800201C9
+            return None
+        f["bits"] |= a[1]
+        for t in sorted(self.threads.values(), key=lambda x: (x.prio, x.rseq)):
+            if t.state == "wait" and t.wait_kind == "flag" \
+                    and t.wait_id == a[0]:
+                ok, got = self._flag_check(f["bits"], t.wait_need, t.wait_mode)
+                if ok:
+                    t.state = "ready"
+                    self._rr_seq = self._rr_seq + 1
+                    t.rseq = self._rr_seq
+                    if t.out_ptr:
+                        off = self._buf_off(t.out_ptr, 4)
+                        if off is not None:
+                            struct.pack_into("<I", off[0], off[1], got)
+        self.cpu.r[2] = 0
         return None
 
     def h_sceKernelClearEventFlag(self):
+        a = self._args(2)
+        f = self.flags.get(a[0])
+        if f is not None:
+            f["bits"] &= ~(a[1] & 0xFFFFFFFF) & 0xFFFFFFFF
+        return None
+
+    def _flag_wait(self, cb=False):
+        a = self._args(5)
+        f = self.flags.get(a[0])
+        t = self._cur
+        if f is None or t is None:
+            self.cpu.r[2] = 0x800201C9
+            return None
+        ok, got = self._flag_check(f["bits"], a[1], a[2])
+        if ok:
+            if a[4]:
+                off = self._buf_off(a[4], 4)
+                if off is not None:
+                    struct.pack_into("<I", off[0], off[1], got)
+            self.cpu.r[2] = 0
+            return None
+        t.state = "wait"
+        t.wait_kind = "flag"
+        t.wait_id = a[0]
+        t.wait_need = a[1]
+        t.wait_mode = a[2]
+        t.out_ptr = a[4]
         return None
 
     def h_sceKernelWaitEventFlag(self):
-        return None
+        return self._flag_wait()
 
     def h_sceKernelWaitEventFlagCB(self):
-        return None
+        return self._flag_wait()
 
     def h_sceKernelReferEventFlagStatus(self):
         return None
+
+    # ---- async IO: complete the request synchronously (retail games fire
+    # OpenAsync/ReadAsync then WaitAsync; we just do the work immediately)
+    def h_sceIoOpenAsync(self):
+        return self.h_sceIoOpen()
+
+    def h_sceIoReadAsync(self):
+        return self.h_sceIoRead()
+
+    def h_sceIoLseekAsync(self):
+        return self.h_sceIoLseek()
+
+    def h_sceIoWaitAsync(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceIoWaitAsyncCB(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceIoPollAsync(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceIoChangeAsyncPriority(self):
+        return None
+
+    def h_sceKernelPrintf(self):
+        a = self._args(1)
+        text = self._cstr(a[0], 512)
+        self.stdout.append(text)
+        if len(self.stdout) > 40:
+            del self.stdout[: len(self.stdout) - 40]
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelCheckCallback(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelCreateFpl(self):
+        self.cpu.r[2] = self._uid + 1
+        self._uid += 1
+        return None
+
+    def h_sceKernelAllocateFpl(self):
+        a = self._args(2)
+        addr = (self._heap + 0xFF) & ~0xFF
+        self._heap = addr + 0x400
+        self.cpu.r[2] = 0x09800000 + addr
+        return None
+
+    def h_sceKernelFreeFpl(self):
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelDeleteFpl(self):
+        return None
+
+    def h_sceKernelSuspendDispatchThread(self):
+        self.cpu.r[2] = 1   # fake saved dispatch state
+        return None
+
+    def h_sceKernelResumeDispatchThread(self):
+        return None
+
+    def h_sceKernelLoadExec(self):
+        # reboot request: pretend success (games only do this on exit)
+        self.cpu.r[2] = 0
+        return None
+
+    def h_sceKernelIsCpuIntrEnable(self):
+        self.cpu.r[2] = 1
+        return None
+
+    # ---- display / GE / power extras
+    def h_sceDisplayGetVcount(self):
+        self.cpu.r[2] = self._frame_index & 0xFFFFFFFF
+        return None
+
+    def h_sceDisplayGetFramePerSec(self):
+        import struct as _st
+        self.cpu.r[2] = _st.unpack("<I", _st.pack("<f", 59.9424))[0]
+        return None
+
+    def h_sceGeEdramGetSize(self):
+        self.cpu.r[2] = 0x00200000   # 2 MB eDRAM
+        return None
+
+    def h_sceGeEdramSetAddrTranslation(self):
+        return None
+
+    def h_sceGeContinue(self):
+        return None
+
+    def h_sceCtrlSetIdleCancelThreshold(self):
+        return None
+
+    def h_scePowerSetClockFrequency350(self):
+        return None
+
+    def h_scePowerRegisterCallback(self):
+        self.cpu.r[2] = self._uid + 1
+        self._uid += 1
+        return None
+
+    def h_scePowerUnregisterCallback(self):
+        return None
+
+    def h_sceUmdWaitDriveStatWithTimer(self):
+        self.cpu.r[2] = 0
+        return None
+
 
     def h_sceKernelCreateLwMutex(self):
         return None
@@ -3814,21 +6249,28 @@ class PspHLE:
 
     def h_sceGeListEnQueue(self):
         self.uses_ge = True
+        a = self._args(4)
+        if self.ge is None:
+            self.ge = GeEngine(self)
+        try:
+            self.ge.enqueue(a[0], a[1])
+        except Exception:
+            pass
         self.cpu.r[2] = 1
         return None
 
     def h_sceGeListEnQueueHead(self):
-        self.uses_ge = True
-        self.cpu.r[2] = 1
-        return None
+        return self.h_sceGeListEnQueue()
 
     def h_sceGeListUpdateStallAddr(self):
         return None
 
     def h_sceGeListSync(self):
+        self.cpu.r[2] = 0   # lists complete synchronously
         return None
 
     def h_sceGeDrawSync(self):
+        self.cpu.r[2] = 0
         return None
 
     def h_sceGeSetCallback(self):
@@ -5565,7 +8007,9 @@ def load_psp_elf(mem, elf, base=PSP_USER_BASE, root_dir=None, iso=None):
         if sname(w[0]) == ".rodata.sceModuleInfo":
             mi = elf[w[4]:w[4] + w[5]]
             module_name = mi[4:32].split(b"\0")[0].decode("latin-1") or "?"
-        if sname(w[0]) != ".lib.stub":
+        # retail ELBs carry one .lib.stub section per import library
+        # (pspsdk numbers them .lib.stub2, .lib.stub3, ...)
+        if not sname(w[0]).startswith(".lib.stub"):
             continue
         _, _, _, vaddr, off, size, _, _, _, _ = w
         for i in range(size // 20):
@@ -5693,6 +8137,7 @@ def boot_elf(mem, elf, root_dir=None, iso=None):
     hle.cpu = cpu
     cpu.hle = hle
     cpu.r[29] = PSP_STACK_TOP - 64
+    hle.spawn_main()   # module_start runs as the root thread of the scheduler
     return cpu, hle, info
 
 
