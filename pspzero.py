@@ -230,6 +230,72 @@ class IsoReader:
             else:
                 yield rel, False, size
 
+    def listdir(self, path=""):
+        """One directory level: sorted [(name, is_dir, lba, size)]."""
+        base = self.root if not path else self.find(path)
+        out = [(name, is_dir, lba, size)
+               for name, is_dir, lba, size in self._iter_dir(base["lba"], base["size"])]
+        out.sort(key=lambda r: r[0].upper())
+        return out
+
+
+class _IsoFile:
+    """File-like window over one extent of an ISO/CSO image - what
+    disc0:/ sceIoOpen handles return. Sector reads stay lazy so huge
+    game files stream instead of loading whole."""
+    _CACHE = 64  # sectors kept per handle
+
+    def __init__(self, iso, lba, size):
+        self._iso = iso
+        self._lba = lba
+        self._size = size
+        self._pos = 0
+        self._cache_blk = -1
+        self._cache = b""
+
+    def _read_sector_run(self, start, n):
+        out = bytearray()
+        pos = start
+        want = n
+        while want > 0:
+            blk, off = divmod(pos, self._iso.SECTOR)
+            if self._cache_blk != blk:
+                self._cache = self._iso.read_extent(
+                    self._lba + blk, self._CACHE * self._iso.SECTOR)
+                self._cache_blk = blk
+            take = min(len(self._cache) - off, want)
+            if take <= 0:
+                break
+            out += self._cache[off:off + take]
+            pos += take
+            want -= take
+        return bytes(out)
+
+    def read(self, n=-1):
+        if self._pos >= self._size:
+            return b""
+        want = self._size - self._pos if n is None or n < 0 else min(n, self._size - self._pos)
+        data = self._read_sector_run(self._pos, want)
+        self._pos += len(data)
+        return data
+
+    def seek(self, off, whence=0):
+        if whence == 1:
+            off = self._pos + off
+        elif whence == 2:
+            off = self._size + off
+        self._pos = max(0, min(off, self._size))
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def seekable(self):
+        return True
+
+    def close(self):
+        pass
+
 
 def parse_sfo(data):
     """PARAM.SFO - the metadata file inside every PSP game image."""
@@ -527,6 +593,10 @@ class MIPS:
         self.output = []
         self.trace = False
         self.steps = 0
+        # retail resilience: unknown opcodes log once per class and run as
+        # NOPs when an HLE layer is attached (demo mode still raises)
+        self.bad_ops = {}      # (kind, op, fn) -> hit count
+        self._bad_seen = set()
         # HLE import layer (set by the EBOOT loader; None for demos)
         self.hle = None
         # block cache (see run_frame): pc -> (closure, instruction count)
@@ -539,6 +609,24 @@ class MIPS:
     def start(self, entry):
         self.pc = entry
         self.npc = entry + 4
+
+    def _unknown_op(self, word, pc, kind=""):
+        """Retail resilience for unimplemented instructions: log once per
+        opcode class, execute as a NOP, keep going. Without an HLE layer
+        (demos / tests) unknown instructions still raise so bugs surface."""
+        if self.hle is None:
+            raise CpuError(
+                "unknown instruction 0x%08X (%sop=%d) at 0x%08X"
+                % (word, (kind + ", ") if kind else "", word >> 26, pc))
+        op = word >> 26
+        key = (kind, op, word & 63 if op in (0, 1, 16, 17, 18, 19, 28, 31) else 0)
+        self.bad_ops[key] = self.bad_ops.get(key, 0) + 1
+        if key not in self._bad_seen:
+            self._bad_seen.add(key)
+            self.hle.stdout.append(
+                "[psp-zero] unimplemented instruction 0x%08X at 0x%08X - "
+                "continuing as NOP" % (word, pc))
+        return None
 
     def step(self):
         if not self.running:
@@ -697,9 +785,7 @@ class MIPS:
                 if R[rt] != 0:
                     R[rd] = R[rs]
             else:
-                raise CpuError(
-                    "unknown instruction 0x%08X (SPECIAL fn=%d) at 0x%08X" % (word, fn, pc)
-                )
+                return self._unknown_op(word, pc, "SPECIAL")
             return None
         if op == 16:  # COP0: homebrew only touches it lightly - fake reads
             if rs == 0:   # mfc0: report a benign zero (Status=0 etc.)
@@ -707,7 +793,7 @@ class MIPS:
                 return None
             if rs == 4:   # mtc0: ignore
                 return None
-            raise CpuError("unsupported COP0 op rs=%d at 0x%08X" % (rs, pc))
+            return self._unknown_op(word, pc, "COP0")
         if op == 17:
             return self._fpu(word, pc)
         if op in (53, 61):  # ldc1 / sdc1: 64-bit FPU loads, rare
@@ -805,7 +891,7 @@ class MIPS:
                 return None
             if fn == 38:  # mtic: set interrupt-enable state (no-op here)
                 return None
-            raise CpuError("unknown SPECIAL2 fn=%d at 0x%08X" % (fn, pc))
+            return self._unknown_op(word, pc, "SPECIAL2")
         if op == 31:  # SPECIAL3 (Allegrex MIPS32r2): seb/seh/wsbh + ext/ins
             if fn == 32:
                 if sh == 16:  # seb: sign-extend lowest byte
@@ -829,7 +915,7 @@ class MIPS:
                     mask = ((1 << size) - 1) << sh
                     R[rt] = (R[rt] & ~mask & 0xFFFFFFFF) | ((R[rs] << sh) & mask)
                 return None
-            raise CpuError("unknown SPECIAL3 fn=%d sa=%d at 0x%08X" % (fn, sh, pc))
+            return self._unknown_op(word, pc, "SPECIAL3")
         addr = (R[rs] + simm) & 0xFFFFFFFF
         if op in (48, 50):  # ll / sc (ll = lw; sc = store + report success)
             if op == 48:
@@ -891,9 +977,7 @@ class MIPS:
             cur[k:4] = vb[0:n]
             m.w32(base, int.from_bytes(bytes(cur), "little"))
         else:
-            raise CpuError(
-                "unknown instruction 0x%08X (op=%d) at 0x%08X" % (word, op, pc)
-            )
+            return self._unknown_op(word, pc)
         return None
 
 
@@ -1380,10 +1464,9 @@ class MIPS:
                 else:
                     self.fpr[fd] = int(a) & 0xFFFFFFFF  # trunc toward zero
             else:
-                raise CpuError("unknown FPU op 0x%08X (rs=%d fn=%d) at 0x%08X"
-                               % (word, rs, fn, pc))
+                return self._unknown_op(word, pc, "COP1/FPU")
             return None
-        raise CpuError("unknown COP1 op 0x%08X (rs=%d) at 0x%08X" % (word, rs, pc))
+        return self._unknown_op(word, pc, "COP1")
 
     # fallbacks used by compiled blocks for the cold paths -------------------
     def _fb_load(self, op, addr, pc):
@@ -1398,7 +1481,8 @@ class MIPS:
             return (v | 0xFFFFFF00) if v & 0x80 else v
         if op == 36:
             return m.r8(addr)
-        raise CpuError("bad load op %d at 0x%08X" % (op, pc))
+        self._unknown_op(0x08000000 | (op << 26), pc, "load")
+        return 0
 
     def _fb_store(self, op, addr, val, pc):
         if op == 43:
@@ -1408,7 +1492,8 @@ class MIPS:
         elif op == 40:
             self.m.w8(addr, val)
         else:
-            raise CpuError("bad store op %d at 0x%08X" % (op, pc))
+            self._unknown_op(0x08000000 | (op << 26), pc, "store")
+        return None
 
     def _fb_exotic(self, word, addr, val, pc):
         m = self.m
@@ -1445,7 +1530,8 @@ class MIPS:
             if cr[0] <= base < cr[1]:
                 self._blocks.clear()
             return 0
-        raise CpuError("bad exotic op at 0x%08X" % pc)
+        self._unknown_op(word, pc, "exotic")
+        return 0
 
     def _fb_exec(self, word, pc):
         """Scalar fallback for degenerate delay slots (branch-in-branch)."""
@@ -1507,9 +1593,14 @@ class MIPS:
             word = m.r32(pc)
             cls = self._cls(word)
             if cls == "bad":
-                raise CpuError(
-                    "unknown instruction 0x%08X (op=%d) at 0x%08X" % (word, word >> 26, pc)
-                )
+                self._unknown_op(word, pc)   # raises unless EBOOT-resilient
+                marks.append(len(lines))
+                insns.append(word)
+                lines.append("pass")   # retail resilience: execute as NOP
+                count += 1
+                pc += 4
+                end_pc = pc
+                continue
             if cls == "sys":
                 lines.append("cpu._sys(%d)" % pc)
                 count += 1
@@ -2924,8 +3015,9 @@ class PspHLE:
     lands on one. Handler semantics are minimal-but-honest: enough for
     pspsdk text/framebuffer homebrew to behave like it does on hardware."""
 
-    def __init__(self, mem, root_dir=None):
+    def __init__(self, mem, root_dir=None, iso=None):
         self.m = mem
+        self.iso = iso          # IsoReader for disc0:/ (mounted UMD image)
         self.stubs = {}          # stub addr -> nid
         self.names = {}          # nid -> "lib/name" for diagnostics
         self.missing = []        # first unimplemented NIDs that got called
@@ -3282,15 +3374,54 @@ class PspHLE:
     def _host_path(self, addr):
         p = self._cstr(addr)
         low = p.lower()
-        for pre in ("ms0:/", "ms0:", "disc0:/", "ef0:/"):
+        for pre in ("ms0:/", "ms0:", "ef0:/", "ef0:"):
             if low.startswith(pre):
                 rel = p[len(pre):].lstrip("/")
                 base = self.root_dir or "."
                 return os.path.join(base, "memstick", rel)
         return None  # unsupported device - caller reports not-found
 
+    def _split_path(self, addr):
+        """(device, relative path) for a guest path; device is 'disc0'
+        (mounted image), 'host' (ms0:/ef0:) or None (unknown)."""
+        p = self._cstr(addr)
+        low = p.lower()
+        for pre in ("disc0:/", "disc0:"):
+            if low.startswith(pre):
+                return "disc0", p[len(pre):].lstrip("/")
+        for pre in ("ms0:/", "ms0:", "ef0:/", "ef0:"):
+            if low.startswith(pre):
+                return "host", p[len(pre):].lstrip("/")
+        return None, p
+
+    def _next_fd(self):
+        return max(4, len(self._fds) + 4)
+
+    @staticmethod
+    def _stat_bytes(mode, size):
+        # SceIoStat: mode, attr, size(u64), st_ctime/atime/mtime (16 each)
+        return struct.pack("<IIQ", mode, 0, size) + bytes(48)
+
     def h_sceIoOpen(self):
         a = self._args(3)
+        dev, rel = self._split_path(a[0])
+        if dev == "disc0":
+            if self.iso is None:
+                self.cpu.r[2] = 0x80020321  # no image mounted
+                return None
+            try:
+                rec = self.iso.find(rel)
+                if rec.get("dir"):
+                    self.cpu.r[2] = 0x80020321
+                    return None
+                f = _IsoFile(self.iso, rec["lba"], rec["size"])
+            except IsoError:
+                self.cpu.r[2] = 0x80020321
+                return None
+            fd = self._next_fd()
+            self._fds[fd] = f
+            self.cpu.r[2] = fd
+            return None
         hp = self._host_path(a[0])
         if hp is None:
             self.cpu.r[2] = 0x80020321  # SCE_KERNEL_ERROR_NODEV
@@ -3305,7 +3436,7 @@ class PspHLE:
         except OSError:
             self.cpu.r[2] = 0x80020321
             return None
-        fd = max(4, len(self._fds) + 4)
+        fd = self._next_fd()
         self._fds[fd] = f
         self.cpu.r[2] = fd
         return None
@@ -3318,6 +3449,7 @@ class PspHLE:
                 f.close()
             except OSError:
                 pass
+        self.cpu.r[2] = 0
         return None
 
     def h_sceIoRead(self):
@@ -3384,16 +3516,34 @@ class PspHLE:
 
     def h_sceIoGetstat(self):
         a = self._args(2)
+        dev, rel = self._split_path(a[0])
+        if dev == "disc0":
+            if self.iso is None:
+                self.cpu.r[2] = 0x80020321
+                return None
+            try:
+                rec = self.iso.find(rel)
+            except IsoError:
+                self.cpu.r[2] = 0x80020321
+                return None
+            mode = 0x11FF if rec.get("dir") else 0x21FF
+            data = self._stat_bytes(mode, rec["size"])
+            off = self._buf_off(a[1], len(data))
+            if off is not None:
+                off[0][off[1]:off[1] + len(data)] = data
+            self.cpu.r[2] = 0
+            return None
         hp = self._host_path(a[0])
         if hp is None or not os.path.exists(hp):
             self.cpu.r[2] = 0x80020321
             return None
         st = os.stat(hp)
         mode = 0x21FF if os.path.isfile(hp) else 0x11FF  # SCE_S_IFREG/IFDIR | 0777
-        rec = struct.pack("<II", mode, 0, st.st_size, 0, 0, 0, 0, 0, 0, 0)
-        off = self._buf_off(a[1], len(rec))
+        data = self._stat_bytes(mode, st.st_size)
+        off = self._buf_off(a[1], len(data))
         if off is not None:
-            off[0][off[1]:off[1] + len(rec)] = rec
+            off[0][off[1]:off[1] + len(data)] = data
+        self.cpu.r[2] = 0
         return None
 
     def h_sceIoChstat(self):
@@ -3447,12 +3597,30 @@ class PspHLE:
 
     def h_sceIoDopen(self):
         a = self._args(1)
+        dev, rel = self._split_path(a[0])
+        if dev == "disc0":
+            if self.iso is None:
+                self.cpu.r[2] = 0x80020321
+                return None
+            try:
+                entries = [(n, d, s) for n, d, _lba, s in self.iso.listdir(rel)]
+            except IsoError:
+                self.cpu.r[2] = 0x80020321
+                return None
+            did = len(self._dirs) + 1
+            self._dirs[did] = entries
+            self._dir_paths[did] = "disc0:/" + rel
+            self.cpu.r[2] = did
+            return None
         hp = self._host_path(a[0])
         if hp is None or not os.path.isdir(hp):
             self.cpu.r[2] = 0x80020321
             return None
         did = len(self._dirs) + 1
-        self._dirs[did] = sorted(os.listdir(hp))
+        self._dirs[did] = [(n, os.path.isdir(os.path.join(hp, n)),
+                            os.path.getsize(os.path.join(hp, n))
+                            if os.path.exists(os.path.join(hp, n)) else 0)
+                           for n in sorted(os.listdir(hp))]
         self._dir_paths[did] = hp
         self.cpu.r[2] = did
         return None
@@ -3463,9 +3631,9 @@ class PspHLE:
         if not entries:
             self.cpu.r[2] = 0  # end of directory
             return None
-        name = entries.pop(0)
-        mode = 0x21FF
-        rec = struct.pack("<II", mode, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        name, is_dir, size = entries.pop(0)
+        mode = 0x11FF if is_dir else 0x21FF
+        rec = self._stat_bytes(mode, size)
         rec = rec + name.encode("utf-8", "replace")[:250].ljust(256, b"\x00") + b"\x00" * 4
         off = self._buf_off(a[1], len(rec))
         if off is not None:
@@ -4263,6 +4431,16 @@ _TAG_INFO_1 = [
         "217aa55c0f0964dbf3569a5e3366c5131d8dc4d97259a0cdb2139ed0dfd3ed7dbb874336"
         "887420cb3f4bc1be110d9c7c40ed169919959065b3b15bc584e097e98b4383b455d2a2b8"
         ), 0x60, 0x60),
+    # DRM BB install package module (decrypt mode 18) - JPCSP KeyVault only.
+    # key_E42C2303 words serialized little-endian per word (like every other
+    # u32[] key here - see JPCSP TAG_INFO.intArrayToTagArray).
+    (0xE42C2303, bytes.fromhex(
+        "6d79f2f6373db7bea273a1ae8870c9a300000000f0902b0b39f7df19d710ea9f"
+        "02db3fb1109f266b000000000000000988d776f5b76dec0e000b85e64a379bc9"
+        "0095ea7aad66670905f2095247278e4e5783f75d1f90110eeff6973983a165d0"
+        "11ca64967aefc9186b7d977af03228a6e2e38664dfae03d2ad7e7f462e5f0295"
+        "e9355c17ad4254628466c9359c7b2afa"
+        ), 0x49, 0x00),
 ]
 
 # ~PSP tag -> (16-byte seed key, kirk7 key code, prx type).
@@ -4685,7 +4863,134 @@ _TAG_INFO_2 = [
     (0x692810F0, bytes.fromhex(
         "21525d76f6810f152f4a408963a01055"
         ), 0x40),
+
+    (0x0B2B90F0, bytes.fromhex(
+        "39f7df19d710ea9f02db3fb1109f266b"
+), 0x5C),
+    (0x0B2B91F0, bytes.fromhex(
+        "461dc9c21d44a668f20637bf62cd119e"
+), 0x5C),
+    (0x0B2B92F0, bytes.fromhex(
+        "110d1a4c8a1917dcd05a6547a5038522"
+), 0x5C),
+    (0x495BE403, bytes.fromhex(
+        "e4988e935b94af19ea306cea6f1f1159"
+), 0x5C),
+    (0x0B2B05F0, bytes.fromhex(
+        "c31a78c5f5bec692f9ef94ea51e55711"
+), 0x5C),
+    (0x0B2B06F0, bytes.fromhex(
+        "9686dd7887a72bd9ddc66c4f89fbd4d7"
+), 0x5C),
+    (0x0B2B08F0, bytes.fromhex(
+        "27e131f5f79be788d68d7c0d9973a18f"
+), 0x5C),
+    (0x0B2B0AF0, bytes.fromhex(
+        "6b3f9158ed40685493d6453f2cd42343"
+), 0x5C),
+    (0x0B2B10F0, bytes.fromhex(
+        "f2914efa4a51977e9931324a18af84ec"
+), 0x5C),
+    (0x0B2B0BF0, bytes.fromhex(
+        "f815cc79108916d6251100eb6bb113e2"
+), 0x5C),
+    (0x0B2B11F0, bytes.fromhex(
+        "1a26fd16320e71d0dcd13ce553d54499"
+), 0x5C),
+    (0x0B2B1EF0, bytes.fromhex(
+        "20dcefb80a8d432768b9f91138948428"
+), 0x5C),
+    (0x0B2B0CF0, bytes.fromhex(
+        "2fb504efcbc8ec823126f70a186fafc7"
+), 0x5C),
+    (0x0B2B12F0, bytes.fromhex(
+        "e5b6dc8394d176ea992d2216e803a203"
+), 0x5C),
+    (0x0B2B1FF0, bytes.fromhex(
+        "ef007932ce707121060ca3a07ba89653"
+), 0x5C),
+    (0x0B2B80F0, bytes.fromhex(
+        "57b4a65c752db94de167e331bf4d70f8"
+), 0x5C),
+    (0x0B2B81F0, bytes.fromhex(
+        "29200b22cf1fd75064a75020ec226fb8"
+), 0x5C),
+    (0x0B2B82F0, bytes.fromhex(
+        "04b69f9239ebe8b2cb3829f64177ffad"
+), 0x5C),
+    (0x457B8AF0, bytes.fromhex(
+        "47ec6015122ce3e04a226f319ffa973e"
+), 0x5B),
+    (0x2FD311F0, bytes.fromhex(
+        "3a6b489686a5c880696ce64bf6041744"
+), 0x47),
+    (0x2FD312F0, bytes.fromhex(
+        "c5fb6903207acfba2c90f8b84dd2f1de"
+), 0x47),
+    (0x2FD313F0, bytes.fromhex(
+        "b024c81643e8f01c8c3067733e9635ef"
+), 0x47),
+    (0xD91680F0, bytes.fromhex(
+        "2c229b123674116749d1d18892f6a1d8"
+), 0x5D),
+    (0xD91681F0, bytes.fromhex(
+        "52b6366c8c467f7acc116299c199be98"
+), 0x5D),
+    (0x63BAB403, bytes.fromhex(
+        "022b6721e786ad9173bcc9dec57a13a4"
+), 0x51),
+    # JPCSP-only tags (PRXDecrypter.java + KeyVault.java), byte-verified:
+    # 0x89742B04 also in PPSSPP's g_tagInfo2 (DRM BB install patch, type 5
+    # flow with its seed xor); 0x0DAA06F0 / 0xE92408F0 are JPCSP extras.
+    (0x89742B04, bytes.fromhex(
+        "d7ebc9247e233d8946e72e47addb0d09"
+), 0x65),
+    (0x0DAA06F0, bytes.fromhex(
+        "ca267da2b9ce246efd32a897f47c1919"
+), 0x65),
+    (0xE92408F0, bytes.fromhex(
+        "2484be35f0c591a33da594128fd04c01"
+), 0x65),
+    # PPSSPP-master DRM BB entries (type 5 flow, shared xor seed). The
+    # 0x2E5E10F0/12F0/13F0 keys came in with the original pspdecrypt port;
+    # 0x2E5E0AF0/11F0/80F0/90F0 are PPSSPP-only.
+    (0x2E5E0AF0, bytes.fromhex(
+        "acd76d90333738923141d636af9f1715"
+), 0x48),
+    (0x2E5E11F0, bytes.fromhex(
+        "75ebe843f4878fd0147f7e39adaf049d"
+), 0x48),
+    (0x2E5E80F0, bytes.fromhex(
+        "0f74af4375cdda398156d9613e16c892"
+), 0x48),
+    (0x2E5E90F0, bytes.fromhex(
+        "67e48f4c08a07db15f51a77298a82d7e"
+), 0x48),
+    # Added from John-K/pspdecrypt (== PPSSPP Core/ELF/PrxDecrypter) + JPCSP KeyVault, byte-verified - see scripts/port_kirk_tags.py
 ]
+
+# ~PSP tag -> (decrypt flow type, seed xor) for entries whose payload is
+# NOT plain type 2. type 5: PRXType5 (pauth / DRM BB patch) - the seed XORs
+# both kirk7 windows; type 6: PRXType6 ECDSA-signed modules. Byte sources:
+# PPSSPP Core/ELF/PrxDecrypter.cpp g_tagInfo2 + JPCSP crypto/KeyVault.java.
+_TAG_INFO_2_META = {
+    0x2FD313F0: (5, bytes.fromhex("a91edd7b09bb22b59da33069136e0ed8")),
+    0x2FD312F0: (5, bytes.fromhex("a91edd7b09bb22b59da33069136e0ed8")),
+    0x2FD311F0: (5, bytes.fromhex("a91edd7b09bb22b59da33069136e0ed8")),
+    0xD91680F0: (6, None),
+    0xD91681F0: (6, None),
+    0x89742B04: (5, bytes.fromhex("ff5ef1e9b1c93ec5dbe06782953a8ea5")),
+    0x0DAA06F0: (5, bytes.fromhex("77322031df7f4b1c8dd7d2c323a9f8a9")),
+    0xE92408F0: (5, bytes.fromhex("2a1bf2d511f893049bf7b17fc78f6a11")),
+    # DRM BB install-package keys (PPSSPP master) share one xor seed
+    0x2E5E0AF0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E10F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E11F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E12F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E13F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E80F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+    0x2E5E90F0: (5, bytes.fromhex("69ba5534f0c0d671e31fdb97e07cd22a")),
+}
 
 _KIRK = None  # lazily built singleton (table build is cheap but per-import)
 
@@ -4767,7 +5072,8 @@ class Kirk:
 
 
 def parse_psp_header(data):
-    """Parse a ~PSP module header (see PrxDecrypter.h PSP_Header)."""
+    """Parse a ~PSP module header (see PrxDecrypter.h PSP_Header; field
+    offsets double-checked against uofw include/loadelf.h PspHeader)."""
     if data[:4] != PSP_MAGIC or len(data) < PSP_HEADER_SIZE:
         raise IsoError("not a ~PSP module (bad magic or truncated header)")
     modname = data[0x0A:0x26].split(b"\0")[0].decode("latin-1")
@@ -4779,11 +5085,23 @@ def parse_psp_header(data):
         "elf_size": int.from_bytes(data[0x28:0x2C], "little"),
         "psp_size": int.from_bytes(data[0x2C:0x30], "little"),
         "entry": int.from_bytes(data[0x30:0x34], "little"),
+        "mod_info_offset": int.from_bytes(data[0x34:0x38], "little"),
         "bss_size": int.from_bytes(data[0x38:0x3C], "little", signed=True),
         "devkitversion": int.from_bytes(data[0x78:0x7C], "little"),
+        "decrypt_mode": data[0x7C],          # SceExecFileDecryptMode
+        "overlap_size": int.from_bytes(data[0x7E:0x80], "little"),
         "comp_size": int.from_bytes(data[0xB0:0xB4], "little", signed=True),
         "tag": int.from_bytes(data[0xD0:0xD4], "little"),
     }
+
+
+# uofw SceExecFileDecryptMode - diagnostics for retail boot failures
+_DECRYPT_MODE_NAMES = {
+    0: "no exec", 1: "bogus module", 2: "kernel module", 3: "vsh module",
+    4: "user module", 9: "umd game exec", 10: "gamesharing exec",
+    12: "ms updater", 13: "demo exec", 14: "app module", 18: "install exec",
+    20: "pops exec", 23: "sprx",
+}
 
 
 def _decrypt_type0(d):
@@ -4900,7 +5218,163 @@ def _decrypt_type2(d):
         return None
 
 
-_DECRYPT_TYPES = (_decrypt_type0, _decrypt_type1, _decrypt_type2)
+def _expand_seed(key, code, bonus=None):
+    """PrxDecrypter.c expandSeed: the 16-byte seed copied into nine
+    0x10-byte blocks with each block's first byte replaced by its block
+    number, kirk7'd, then optionally XORed with a 16-byte bonus seed
+    (type 5 modules)."""
+    xb = bytearray()
+    for blk in range(9):
+        xb += bytes([blk]) + key[1:]
+    xb = bytearray(_kirk().kirk7(bytes(xb), code))
+    if bonus:
+        for i in range(len(xb)):
+            xb[i] ^= bonus[i % 0x10]
+    return bytes(xb)
+
+
+def _decrypt_type5(d):
+    """pspDecryptType5 (PrxDecrypter.c PRXType5): pauth / DRM BB patch
+    modules. The file's kirk header + sha1[0:0x10] and the id window are
+    seed-XORed kirk7 blobs; the kirk header is therefore unwrapped twice
+    (once inside the 0x50/0x60 windows, once for the CMD1 header)."""
+    if len(d) < 0x150:
+        return None
+    tag = int.from_bytes(d[0xD0:0xD4], "little")
+    pti = next(((t, key, code) for t, key, code in _TAG_INFO_2 if t == tag),
+               None)
+    if pti is None:
+        return None
+    _t, key, code = pti
+    typ, seed = _TAG_INFO_2_META.get(tag, (2, None))
+    if typ != 5 or seed is None:
+        return None
+    xb = _expand_seed(key, code, seed)
+    # PRXType5 struct (re-layout of the header)
+    st = bytearray(0x150)
+    st[0x00:0x04] = d[0xD0:0xD4]                   # tag
+    st[0x5C:0x6C] = d[0x140:0x150]                 # id
+    st[0x6C:0x80] = d[0x12C:0x140]                 # sha1
+    st[0x80:0xC0] = d[0x80:0xB0] + d[0xC0:0xD0]    # kirk header (split)
+    st[0xC0:0xD0] = d[0xB0:0xC0]                   # kirk metadata
+    st[0xD0:0x150] = d[:0x80]                      # prx header
+    # PRXType5::decrypt step 1: (kirk header + sha1[0:0x10]) xor seed -> kirk7
+    data = bytearray(st[0x80:0xC0]) + bytearray(st[0x6C:0x7C])   # 0x50 bytes
+    for i in range(0x50):
+        data[i] ^= seed[i % 0x10]
+    data = bytearray(_kirk().kirk7(bytes(data), code))
+    st[0x80:0xC0] = data[:0x40]
+    st[0x6C:0x7C] = data[0x40:0x50]
+    # step 2: id..kirkHeader[0:0x3C] xor seed -> kirk7 (0x60-byte window)
+    p = bytearray(st[0x5C:0xBC])
+    for i in range(0x60):
+        p[i] ^= seed[i % 0x10]
+    st[0x5C:0xBC] = _kirk().kirk7(bytes(p), code)
+    if hashlib.sha1(bytes(st[0x00:0x04]) + xb[:0x10] + bytes(st[0x04:0x5C])
+                    + bytes(st[0x5C:0x6C]) + bytes(st[0x80:0xC0])
+                    + bytes(st[0xC0:0xD0]) + bytes(st[0xD0:0x150])).digest() \
+            != bytes(st[0x6C:0x80]):
+        return None
+    hdr = bytearray(0x90)
+    hdr[0x70:0x80] = st[0xC0:0xD0]               # data_size / data_offset
+    hb = bytes(st[0x80:0xC0])
+    hdr[0:0x40] = bytes(h ^ xb[0x10 + i] for i, h in enumerate(hb))
+    hdr[0:0x40] = _kirk().kirk7(bytes(hdr[0:0x40]), code)
+    hdr[0:0x40] = bytes(h ^ xb[0x50 + i] for i, h in enumerate(hdr[:0x40]))
+    hdr[0x60:0x64] = b"\x01\x00\x00\x00"         # mode 1
+    out = bytearray(d)
+    out[0x20:0xB0] = hdr
+    out[0xB0:0x130] = st[0xD0:0x150]
+    try:
+        return _kirk().cmd1(bytes(out[0x20:])), None
+    except KirkError:
+        return None
+
+
+def _decrypt_type6(d):
+    """pspDecryptType6 (PrxDecrypter.c PRXType6): ECDSA-signed modules
+    (0xD91680F0/0xD91681F0 era). Type-2 core plus the 0x20-byte ECDSA
+    signature tail from file 0x10C, which rides in the CMD1 header."""
+    if len(d) < 0x150:
+        return None
+    tag = int.from_bytes(d[0xD0:0xD4], "little")
+    pti = next(((t, key, code) for t, key, code in _TAG_INFO_2 if t == tag),
+               None)
+    if pti is None:
+        return None
+    _t, key, code = pti
+    typ, _seed = _TAG_INFO_2_META.get(tag, (2, None))
+    if typ != 6:
+        return None
+    xb = _expand_seed(key, code)
+    st = bytearray(0x150)
+    st[0x00:0x04] = d[0xD0:0xD4]                   # tag
+    st[0x3C:0x5C] = d[0x10C:0x12C]                 # ecdsa signature tail
+    st[0x5C:0x6C] = d[0x140:0x150]                 # id
+    st[0x6C:0x80] = d[0x12C:0x140]                 # sha1
+    st[0x80:0xC0] = d[0x80:0xB0] + d[0xC0:0xD0]    # kirk header (split)
+    st[0xC0:0xD0] = d[0xB0:0xC0]                   # kirk metadata
+    st[0xD0:0x150] = d[:0x80]                      # prx header
+    st[0x5C:0xBC] = _kirk().kirk7(bytes(st[0x5C:0xBC]), code)
+    if hashlib.sha1(bytes(st[0x00:0x04]) + xb[:0x10] + bytes(st[0x04:0x3C])
+                    + bytes(st[0x3C:0x5C]) + bytes(st[0x5C:0x6C])
+                    + bytes(st[0x80:0xC0]) + bytes(st[0xC0:0xD0])
+                    + bytes(st[0xD0:0x150])).digest() \
+            != bytes(st[0x6C:0x80]):
+        return None
+    hdr = bytearray(0x90)
+    hdr[0x40:0x60] = st[0x3C:0x5C]               # ECDSA signature tail
+    hdr[0x70:0x80] = st[0xC0:0xD0]               # data_size / data_offset
+    hb = bytes(st[0x80:0xC0])
+    hdr[0:0x40] = bytes(h ^ xb[0x10 + i] for i, h in enumerate(hb))
+    hdr[0:0x40] = _kirk().kirk7(bytes(hdr[0:0x40]), code)
+    hdr[0:0x40] = bytes(h ^ xb[0x50 + i] for i, h in enumerate(hdr[:0x40]))
+    hdr[0x60:0x64] = b"\x01\x00\x00\x00"         # mode 1
+    hdr[0x64] = 1                                # ecdsa_hash -> skip CMAC check
+    out = bytearray(d)
+    out[0x20:0xB0] = hdr
+    out[0xB0:0x130] = st[0xD0:0x150]
+    try:
+        return _kirk().cmd1(bytes(out[0x20:])), None
+    except KirkError:
+        return None
+
+
+_DECRYPT_TYPES = (_decrypt_type0, _decrypt_type1, _decrypt_type2,
+                  _decrypt_type5, _decrypt_type6)
+
+
+def _tag_error_text(hdr):
+    """Honest, actionable diagnostic for a ~PSP module whose tag has no
+    open-source key. The tag/key tables above were cross-checked byte for
+    byte against every public decrypter (pspdecrypt + PPSSPP g_tagInfo/
+    g_tagInfo2, JPCSP PRXDecrypter.java, and the uofw 6.60 memlmd memcmp
+    table - the real firmware matches tags exactly, no masking); a missing
+    tag means Sony never published that key anywhere we can verify, so we
+    say so instead of guessing bytes."""
+    dm = hdr.get("decrypt_mode")
+    dm_txt = "" if dm is None else " (decrypt mode %d = %s)" % (
+        dm, _DECRYPT_MODE_NAMES.get(dm, "unknown"))
+    # nearest known tag in the same family (same top 3 bytes), so the
+    # message can point at the published key the file's tag almost matches
+    fam = hdr["tag"] >> 8
+    near = ""
+    for t, _k, _c in _TAG_INFO_2:
+        if t >> 8 == fam and t != hdr["tag"]:
+            near = (" - the published 0x%06Xxx family key covers tag "
+                    "0x%08X, but memlmd compares all 4 tag bytes, so the "
+                    "key does not apply" % (fam, t))
+            break
+    return (
+        "cannot decrypt ~PSP module '%s' (tag 0x%08X%s not in the "
+        "open-source key tables%s) - this retail key has not been published "
+        "by any open-source decrypter (pspdecrypt, PPSSPP, JPCSP and the "
+        "uofw 6.60 memlmd tables were checked, %d tags ported and "
+        "byte-verified); retail UMD images ship the same module "
+        "unencrypted as PSP_GAME/SYSDIR/BOOT.BIN, which psp-zero tries "
+        "automatically"
+        % (hdr["modname"] or "?", hdr["tag"], dm_txt, near,
+           len(_TAG_INFO_2)))
 
 
 def _gzip_inflate(data):
@@ -4935,9 +5409,7 @@ def decrypt_psp_module(data):
             payload, kind = _gzip_inflate(
                 module[0x150:hdr["psp_size"]]), "gzip"
         else:
-            raise IsoError(
-                "cannot decrypt ~PSP module '%s' (tag 0x%08X not in the "
-                "open-source key tables)" % (hdr["modname"] or "?", hdr["tag"]))
+            raise IsoError(_tag_error_text(hdr))
     if payload[:2] == b"\x1f\x8b":
         payload, kind = _gzip_inflate(payload), kind + "+gzip"
     elif payload[:4] in (b"KL4E", b"KL3E", b"2RLZ"):
@@ -4981,10 +5453,11 @@ def parse_pbp(data):
     return out
 
 
-def load_psp_elf(mem, elf, base=PSP_USER_BASE, root_dir=None):
+def load_psp_elf(mem, elf, base=PSP_USER_BASE, root_dir=None, iso=None):
     """Load a pspsdk-built user module into RAM the way the PSP kernel does:
     copy PT_LOAD segments to base, apply PSP relocations (SHT_PSPREL), then
-    walk .lib.stub to bind every import stub to its NID. Returns
+    walk .lib.stub to bind every import stub to its NID. `iso` (an
+    IsoReader) is mounted as disc0:/ for the module's file I/O. Returns
     {entry, module, hle, heap_end}."""
     if elf[:4] != b"\x7fELF":
         raise IsoError("payload is not an ELF")
@@ -5084,7 +5557,7 @@ def load_psp_elf(mem, elf, base=PSP_USER_BASE, root_dir=None):
                 mem.ram[a32:a32 + 4] = data.to_bytes(4, "little")
 
     # 4. imports: walk .lib.stub (20-byte entries), bind stubs to NIDs
-    hle = PspHLE(mem, root_dir=root_dir)
+    hle = PspHLE(mem, root_dir=root_dir, iso=iso)
     module_name = "?"
     for w in secs:
         if shstr is None:
@@ -5183,20 +5656,37 @@ def ppm_to_rows(ppm):
 
 
 def iso_load_eboot(iso):
-    """Read an ISO/CSO's PSP_GAME/SYSDIR/EBOOT.BIN and turn it into a
-    loadable ELF: kirk-decrypted for retail modules, plain ELF for homebrew
-    ones. Returns (elf_bytes, header dict). Raises IsoError."""
-    rec = iso.find("PSP_GAME/SYSDIR/EBOOT.BIN")
-    data = iso.read_extent(rec["lba"], rec["size"])
+    """Read an ISO/CSO's boot module and turn it into a loadable ELF.
+
+    Tries PSP_GAME/SYSDIR/EBOOT.BIN first (kirk-decrypted for retail
+    modules, plain ELF for homebrew ones). If that module cannot be
+    decrypted, falls back to PSP_GAME/SYSDIR/BOOT.BIN - retail UMD images
+    carry the same executable unencrypted under that name (this is the
+    copy the firmware's own disc tools read), so discs with a private
+    per-firmware EBOOT tag still boot. Returns (elf_bytes, header dict)."""
+    eboot_err = None
+    try:
+        rec = iso.find("PSP_GAME/SYSDIR/EBOOT.BIN")
+        data = iso.read_extent(rec["lba"], rec["size"])
+        if data[:4] == b"\x7fELF":
+            return data, {"modname": "?", "decrypted": "plain elf"}
+        return decrypt_psp_module(data)
+    except IsoError as e:
+        eboot_err = e
+    try:
+        rec = iso.find("PSP_GAME/SYSDIR/BOOT.BIN")
+        data = iso.read_extent(rec["lba"], rec["size"])
+    except IsoError:
+        raise eboot_err
     if data[:4] == b"\x7fELF":
-        return data, {"modname": "?", "decrypted": "plain elf"}
+        return data, {"modname": "?", "decrypted": "plain elf (BOOT.BIN)"}
     return decrypt_psp_module(data)
 
 
-def boot_elf(mem, elf, root_dir=None):
+def boot_elf(mem, elf, root_dir=None, iso=None):
     """Common EBOOT boot sequence: load the ELF, wire CPU + HLE, set the
     stack. Returns (cpu, hle, info)."""
-    info = load_psp_elf(mem, elf, root_dir=root_dir)
+    info = load_psp_elf(mem, elf, root_dir=root_dir, iso=iso)
     cpu = MIPS(mem)
     cpu.start(info["entry"])
     hle = info["hle"]
@@ -5206,10 +5696,11 @@ def boot_elf(mem, elf, root_dir=None):
     return cpu, hle, info
 
 
-def run_module(elf, frames=10, input_bits=0, trace=False, verbose=False):
+def run_module(elf, frames=10, input_bits=0, trace=False, verbose=False,
+               iso=None):
     """Load and run a decrypted module ELF headless. Returns (cpu, hle, ppms)."""
     mem = Memory()
-    cpu, hle, _info = boot_elf(mem, elf)
+    cpu, hle, _info = boot_elf(mem, elf, iso=iso)
     cpu.trace = trace
     ppms = []
     for i in range(frames):
@@ -5412,13 +5903,24 @@ def cmd_boot(args):
     name = (hdr or {}).get("modname") or title or os.path.basename(path)
     kind = (hdr or {}).get("decrypted") or "plain elf"
     print(paint("module", C.BOLD) + ": {}  ({})".format(name, kind))
+    iso_obj = None
+    if not path.lower().endswith(".pbp"):
+        try:
+            iso_obj = IsoReader(path)
+        except IsoError:
+            iso_obj = None
     cpu, hle, ppms = run_module(elf, frames=args.frames,
                                 input_bits=_input_bits(args.input),
-                                trace=args.trace, verbose=args.verbose)
+                                trace=args.trace, verbose=args.verbose,
+                                iso=iso_obj)
     if hle.stdout:
         print(paint("output", C.BOLD) + ": " + " ".join(hle.stdout[-60:]))
     if hle.missing:
         print(hint("unimplemented imports called: " + ", ".join(hle.missing)))
+    if cpu.bad_ops:
+        print(hint("unimplemented instructions hit as NOPs: " + ", ".join(
+            "{} x{}".format("/".join(str(p) for p in k), v)
+            for k, v in list(cpu.bad_ops.items())[:8])))
     if args.shot and ppms and ppms[-1]:
         with open(args.shot, "wb") as f:
             f.write(encode_png(ppm_to_rows(ppms[-1])))
